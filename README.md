@@ -207,12 +207,12 @@ For checked Triton calls and SciPy-backed calls, `NaN` and `-inf` raise `ValueEr
 
 ### Practical notes
 
-- **The first call can compile.** A fresh process may compile the kernel on its first call. With a populated disk cache, the measured private adapter first call took about 0.4 s on the L4 and H100 and about 1.0 s on the A100. See [Cache-state first-call comparison](#cache-state-first-call-comparison) for the timing scope. Matrix dimensions are passed to the kernel at runtime, so shapes in the same power-of-two column bucket share one binary for a fixed GPU, dtype, pointer alignment and warp count. Run one call per shape class at start-up, outside timed or latency-sensitive code.
+- **The first call can compile.** A fresh process may compile the kernel on its first call. With a populated disk cache, the measured private adapter first call took about 0.4 s on the A100 and H100 and about 1.2 s on the L4. See [Cache-state first-call comparison](#cache-state-first-call-comparison) for the timing scope. Matrix dimensions are passed to the kernel at runtime, so shapes in the same power-of-two column bucket share one binary for a fixed GPU, dtype, pointer alignment and warp count. Run one call per shape class at start-up, outside timed or latency-sensitive code.
 - **Several GPUs.** A cost on any CUDA device is solved on that device, with no `torch.cuda.device(...)` context needed and non-default streams supported. A two-device acceptance test runs in CI.
 - **Ties.** When several assignments have the same total cost, the one returned can differ from SciPy's. Compare objective values, not indices, on tied costs.
 - **Large batches.** Per-batch offsets use 64-bit arithmetic, so a large batch no longer wraps its addresses at 2^31 elements.
 - **Autograd.** The returned assignment is integer and not differentiable. If you need gradients, index the cost with the returned pairs: `cost.gather(2, ...)` or advanced indexing keeps the graph.
-- **Pinning inside another project.** Packages that depend on this one by an exact version (RF-DETR's `train` extra pins `torch-hungarian==0.1.0rc0`) do not receive newer releases until that pin is relaxed.
+- **Pinning inside another project.** A package that depends on this one by an exact version does not receive newer releases until that pin is relaxed. RF-DETR 1.12.0 and 1.12.1 pin `torch-hungarian==0.1.0rc0` in their `train` extra. RF-DETR's `develop` branch has depended on the upstream `torch-linear-assignment` distribution since its pull request 1736, and both distributions provide the import `torch_linear_assignment`, so an environment can hold only one of them.
 
 ## Performance
 
@@ -222,21 +222,23 @@ All numbers below are batch-208 `float32` problems on real GPUs and every assign
 
 The `readme` preset ran through Modal with full validation (`validation=full`) and five fresh-process rounds. The GPU columns report the private Triton adapter lane (`triton/full`). The harness measures public API latency separately in `public_cuda/triton`.
 
-- **`first, cached`** is the first call of a fresh process whose Triton cache already holds the compiled kernels (a throwaway process compiles into the cache first, then the measured process starts fresh). It includes loading the kernels from disk and the first launch. The private adapter is slower than SciPy for every transpose and direct case. For the square case it is faster on L4 and H100 and slower on A100.
+- **`first, cached`** is the first call of a fresh process whose Triton cache already holds the compiled kernels (a throwaway process compiles into the cache first, then the measured process starts fresh). It includes loading the kernels from disk and the first launch. The private adapter is slower than SciPy for every transpose and direct case. For the square case it is faster on A100 and H100 and slower on L4.
 - **`warm`** is the median of the timed repetitions after warm-up, the number that matters in a loop. It comes from the same run as the `first, cached` row of that GPU, so SciPy and Triton ran on the same host.
 
-| GPU / timing         | SciPy CPU (ms)       | Private Triton adapter (ms) | SciPy / private Triton |
-| -------------------- | -------------------- | --------------------------- | ---------------------- |
-| L4 (first, cached)   | 48.6 / 556.0 / 294.5 | 412.1 / 439.8 / 422.0       | 0.12x / 1.26x / 0.70x  |
-| L4 (warm)            | 46.6 / 552.3 / 292.3 | 1.1 / 8.2 / 4.8             | 42.1x / 67.6x / 60.7x  |
-| A100 (first, cached) | 59.4 / 631.6 / 345.9 | 1017.0 / 1018.3 / 1000.6    | 0.06x / 0.62x / 0.35x  |
-| A100 (warm)          | 58.2 / 630.5 / 343.6 | 1.7 / 11.6 / 3.4            | 33.4x / 54.1x / 100.1x |
-| H100 (first, cached) | 46.3 / 481.3 / 276.6 | 394.5 / 442.8 / 402.8       | 0.12x / 1.09x / 0.69x  |
-| H100 (warm)          | 45.2 / 481.4 / 275.3 | 0.9 / 5.7 / 2.2             | 48.3x / 84.6x / 123.4x |
+| GPU / timing         | SciPy CPU (ms)       | Private Triton adapter (ms) | SciPy / private Triton  |
+| -------------------- | -------------------- | --------------------------- | ----------------------- |
+| L4 (first, cached)   | 74.0 / 783.8 / 426.2 | 1196.5 / 1208.3 / 1230.0    | 0.06x / 0.65x / 0.35x   |
+| L4 (warm)            | 71.6 / 785.1 / 422.4 | 1.4 / 6.9 / 3.6             | 51.1x / 113.8x / 117.3x |
+| A100 (first, cached) | 51.0 / 630.6 / 317.4 | 382.4 / 398.2 / 397.8       | 0.13x / 1.58x / 0.80x   |
+| A100 (warm)          | 50.0 / 628.6 / 314.3 | 1.4 / 10.0 / 2.9            | 35.7x / 62.9x / 108.4x  |
+| H100 (first, cached) | 54.1 / 556.3 / 321.7 | 419.7 / 408.0 / 421.5       | 0.13x / 1.36x / 0.76x   |
+| H100 (warm)          | 52.1 / 554.1 / 324.3 | 0.9 / 5.8 / 2.0             | 57.9x / 95.5x / 162.2x  |
 
-Warm speedups over SciPy span `33.4x` to `123.4x` with exact assignment parity in every row. The three GPUs are an NVIDIA L4, an NVIDIA A100-SXM4-40GB and an NVIDIA H100 80GB HBM3. The runs are GitHub Actions runs `45364422739` (L4) and `45364474487` (A100) at commit `902c5fb`, and `45358451901` (H100) at commit `688b275`; those commits change only the benchmark script, its tests, the Modal runner and the documentation, not the solver. The records are source-bound JSONL. The aggregated H100 records still carry the label `empty_unique_triton_cache`, because that run predates the fix that keeps each worker's cache policy; its arguments and its much lower first-call times show the cache was populated.
+Warm speedups over SciPy span `35.7x` to `162.2x` with exact assignment parity in every row. The three GPUs are an NVIDIA L4, an NVIDIA A100-SXM4-40GB and an NVIDIA H100 80GB HBM3. All six runs are GitHub Actions runs at commit `52e32fe`, the merge of the host-overhead pull request. The cached rows come from [L4 `46090230990`](https://github.com/Borda/torch-hungarian/actions/runs/46090230990), [A100 `46125879842`](https://github.com/Borda/torch-hungarian/actions/runs/46125879842) and [H100 `46090346243`](https://github.com/Borda/torch-hungarian/actions/runs/46090346243). The A100 cached run is a rerun, because the first attempt failed on a Modal rate limit before it measured anything. The records are source-bound JSONL.
 
-For example, the H100 job reports public API cached first-call medians of `438.5 / 485.1 / 458.2` ms and warm medians of `1.0 / 5.7 / 2.3` ms. The A100 job reports public API cached first-call medians of `1087.8 / 1104.7 / 1094.1` ms and warm medians of `1.8 / 11.7 / 3.5` ms. Both jobs report exact parity for all three shapes across five rounds. [H100 benchmark job](https://github.com/Borda/torch-hungarian/actions/runs/45358451901/job/138322172605), [A100 benchmark job](https://github.com/Borda/torch-hungarian/actions/runs/45364474487/job/138342587165)
+For example, the H100 run reports public API cached first-call medians of `469.2 / 505.8 / 498.8` ms and warm medians of `1.0 / 5.9 / 2.1` ms. The A100 run reports public API cached first-call medians of `474.9 / 487.0 / 474.6` ms and warm medians of `1.5 / 10.2 / 3.0` ms. The L4 run reports `1300.3 / 1310.8 / 1310.6` ms and `1.5 / 7.0 / 3.6` ms. All three runs report exact parity for every shape across five rounds.
+
+Compare these rows with earlier README numbers carefully. SciPy ran on a different Modal host for each run, and on the L4 it was about 50% slower than in the earlier run, so the L4 ratios are not comparable with the older ones. The L4 cached first call also rose from about `0.4` s to about `1.2` s between the earlier run and this one; the cause has not been investigated.
 
 SciPy ran on the Modal host CPU. The harness records its identity in `run_metadata.system.cpu_model` and may fall back to a generic processor or architecture value. Compare SciPy across runs only when their recorded CPU models match. The benchmark lane uses the requested GPU type for each row.
 
@@ -246,20 +248,20 @@ The table compares first-call medians from separate fresh-process runs with empt
 
 | GPU  | First call, empty cache (ms) | First call, cached (ms)  | Empty minus populated (ms) |
 | ---- | ---------------------------- | ------------------------ | -------------------------- |
-| L4   | 2754.7 / 2499.4 / 2564.7     | 412.1 / 439.8 / 422.0    | 2343 / 2060 / 2143         |
-| A100 | 2154.2 / 1958.3 / 2023.4     | 1017.0 / 1018.3 / 1000.6 | 1137 / 940 / 1023          |
-| H100 | 1445.7 / 1214.6 / 1278.5     | 394.5 / 442.8 / 402.8    | 1051 / 772 / 876           |
+| L4   | 2653.4 / 2407.2 / 2493.6     | 1196.5 / 1208.3 / 1230.0 | 1457 / 1199 / 1264         |
+| A100 | 1604.2 / 1378.2 / 1443.3     | 382.4 / 398.2 / 397.8    | 1222 / 980 / 1046          |
+| H100 | 1403.8 / 1212.8 / 1299.3     | 419.7 / 408.0 / 421.5    | 984 / 805 / 878            |
 
-The empty-cache column comes from GitHub Actions runs `45293277313` (L4), `45293358658` (A100) and `45293390707` (H100) at commit `ed522be`, separate runs from the cached ones. Their differences include cache I/O, process and host differences, and any compilation work. The A100 first call stays near `1` s even with the cache populated, about two and a half times the L4 and H100 figures.
+The empty-cache column comes from GitHub Actions runs [`46090227529`](https://github.com/Borda/torch-hungarian/actions/runs/46090227529) (L4), [`46090234114`](https://github.com/Borda/torch-hungarian/actions/runs/46090234114) (A100) and [`46090342924`](https://github.com/Borda/torch-hungarian/actions/runs/46090342924) (H100) at commit `52e32fe`, separate runs from the cached ones. Their differences include cache I/O, process and host differences, and any compilation work. On the A100 and H100 a populated cache cuts the first call to about `0.4` s. On the L4 it stays near `1.2` s.
 
 ### Hardware coverage
 
 | GPU                                      | SciPy reference comparison                                          | Triton validation                                                         |
 | ---------------------------------------- | ------------------------------------------------------------------- | ------------------------------------------------------------------------- |
-| NVIDIA L4 (`sm_89`)                      | Exact in all 18 rows (`ed522be`); all 30 cases earlier (`eee95ffc`) | `78/78` tests pass (`eee95ffc`)                                           |
+| NVIDIA L4 (`sm_89`)                      | Exact in all 18 rows (`52e32fe`); all 30 cases earlier (`eee95ffc`) | `78/78` tests pass (`eee95ffc`)                                           |
 | NVIDIA A10 and A10G (`sm_86`)            | not benchmarked                                                     | 348 pass, 5 skipped; the 2 two-GPU tests pass on two A10 GPUs (`ed522be`) |
-| NVIDIA A100 (`sm_80`)                    | Exact in all 18 rows (`ed522be`); all 30 cases earlier (`eee95ffc`) | `78/78` tests pass (`eee95ffc`)                                           |
-| NVIDIA H100 (`sm_90`)                    | Exact in all 18 rows (`ed522be`)                                    | 348 pass, 5 skipped (`ed522be`)                                           |
+| NVIDIA A100 (`sm_80`)                    | Exact in all 18 rows (`52e32fe`); all 30 cases earlier (`eee95ffc`) | `78/78` tests pass (`eee95ffc`)                                           |
+| NVIDIA H100 (`sm_90`)                    | Exact in all 18 rows (`52e32fe`)                                    | 348 pass, 5 skipped (`ed522be`)                                           |
 | NVIDIA RTX PRO 6000 Blackwell (`sm_120`) | Exact in all 30 cases (`eee95ffc`)                                  | `78/78` tests pass (`eee95ffc`)                                           |
 
 The current test runs are GitHub Actions runs `45293142742` (A10, A10G) and `45343270651` (H100). The 5 skipped tests are the 3 MPS tests, which need Apple hardware, and the 2 two-GPU tests, which need a second device and pass in the two-GPU leg. The suite has grown since the `78/78` runs, so the counts differ. The hosted test lane asks Modal for an L4 and accepts an A10 or L40S when no L4 is free, which is why the current runs name A10 hardware. The L4 and A100 test counts and the RTX PRO 6000 rows have not been re-run at the current commit.
