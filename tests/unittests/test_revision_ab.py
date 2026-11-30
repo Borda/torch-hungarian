@@ -77,6 +77,38 @@ def test_build_runs_repeats_the_reference_last() -> None:
     assert [run.revision for run in runs] == [REFERENCE, CANDIDATE, REFERENCE]
 
 
+def test_build_runs_places_extra_candidates_between_the_candidate_and_the_repeat() -> None:
+    """Extra revisions share the session, each with its own label, and the repeat still closes it."""
+    extras = ("c" * 40, "d" * 40)
+    runs = ab.build_runs(REFERENCE, CANDIDATE, extras)
+    assert [run.label for run in runs] == [
+        "reference",
+        "candidate",
+        "candidate ccccccc",
+        "candidate ddddddd",
+        "reference repeat",
+    ]
+    assert [run.revision for run in runs] == [REFERENCE, CANDIDATE, *extras, REFERENCE]
+
+
+def test_parse_arguments_splits_and_checks_extra_candidates() -> None:
+    """Extra candidates must be full commits, like the main two."""
+    arguments = ab.parse_arguments(
+        ["--reference", REFERENCE, "--candidate", CANDIDATE, "--extra-candidates", f"{'c' * 40},{'d' * 40}"]
+    )
+    assert arguments.extra_candidates == ("c" * 40, "d" * 40)
+    with pytest.raises(SystemExit):
+        ab.parse_arguments(["--reference", REFERENCE, "--candidate", CANDIDATE, "--extra-candidates", "abc"])
+
+
+def test_format_comparison_names_an_extra_candidate() -> None:
+    """The table of an extra candidate says which revision it is; the main candidate keeps the plain header."""
+    shapes = {(1, 300, 1): 1.0}
+    named = ab.compare("rfdetr", shapes, shapes, shapes, "candidate ccccccc")
+    assert "(candidate ccccccc)" in ab.format_comparison(named, 0.90, 1.03)
+    assert "(" not in ab.format_comparison(ab.compare("rfdetr", shapes, shapes, shapes), 0.90, 1.03).splitlines()[0]
+
+
 def test_validated_records_accepts_a_clean_complete_result(tmp_path: Path) -> None:
     """Every shape has all rounds from the expected checkout."""
     repo = tmp_path.resolve()

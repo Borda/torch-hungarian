@@ -55,9 +55,14 @@ class Run(NamedTuple):
     revision: str
 
 
-def build_runs(reference: str, candidate: str) -> list[Run]:
-    """Order the passes so the repeat of the reference runs last and shows the drift over the session."""
-    return [Run("reference", reference), Run("candidate", candidate), Run("reference repeat", reference)]
+def build_runs(reference: str, candidate: str, extra_candidates: tuple[str, ...] = ()) -> list[Run]:
+    """Order the passes so the repeat of the reference runs last and shows the drift over the session.
+
+    ``extra_candidates`` are further revisions measured in the same session, such as the commits between a
+    release and a candidate when looking for the change that slowed a call down.
+    """
+    extras = [Run(f"candidate {revision[:7]}", revision) for revision in extra_candidates]
+    return [Run("reference", reference), Run("candidate", candidate), *extras, Run("reference repeat", reference)]
 
 
 def _check_record(record: object, revision: str, repo: Path, rounds: int, path: Path) -> None:
@@ -136,10 +141,15 @@ class Comparison(NamedTuple):
     candidate: dict[Shape, float]
     repeat: dict[Shape, float]
     skipped: list[Shape]
+    label: str = "candidate"
 
 
 def compare(
-    preset: str, reference: dict[Shape, float], candidate: dict[Shape, float], repeat: dict[Shape, float]
+    preset: str,
+    reference: dict[Shape, float],
+    candidate: dict[Shape, float],
+    repeat: dict[Shape, float],
+    label: str = "candidate",
 ) -> Comparison:
     """Divide the candidate's and the repeat's medians by the reference's, on the shapes all three share.
 
@@ -158,6 +168,7 @@ def compare(
         {shape: candidate[shape] / reference[shape] for shape in common},
         {shape: repeat[shape] / reference[shape] for shape in common},
         skipped,
+        label,
     )
 
 
@@ -183,7 +194,8 @@ def verdict(comparison: Comparison, gain_threshold: float, guard: float) -> str:
 
 def format_comparison(comparison: Comparison, gain_threshold: float, guard: float) -> str:
     """Render one preset's per-shape ratios, the summary line and the verdict as plain text."""
-    lines = [f"Preset {comparison.preset}, {BACKEND}/{VALIDATION}: median warm time, ratio to the reference", ""]
+    which = "" if comparison.label == "candidate" else f" ({comparison.label})"
+    lines = [f"Preset {comparison.preset}{which}, {BACKEND}/{VALIDATION}: median warm time, ratio to the reference", ""]
     lines.append(f"{'batch x workers x tasks':<26}{'candidate':>11}{'repeat':>9}")
     for shape in sorted(comparison.candidate):
         label = " x ".join(str(part) for part in shape)
@@ -232,6 +244,11 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--reference", required=True, help="full commit of the revision to compare against")
     parser.add_argument("--candidate", required=True, help="full commit of the revision under test")
+    parser.add_argument(
+        "--extra-candidates",
+        default="",
+        help="comma-separated full commits measured in the same session, after the candidate",
+    )
     parser.add_argument("--presets", default=",".join(PRESETS), help="comma-separated; the first is gated for a gain")
     parser.add_argument("--process-rounds", type=int, default=3)
     parser.add_argument("--gain-threshold", type=float, default=0.90, help="largest median ratio that counts as a gain")
@@ -241,13 +258,16 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
     arguments = parser.parse_args(argv)
     if len(arguments.reference) != 40 or len(arguments.candidate) != 40:
         parser.error("--reference and --candidate must be full 40-character commits")
+    arguments.extra_candidates = tuple(filter(None, arguments.extra_candidates.split(",")))
+    if any(len(revision) != 40 for revision in arguments.extra_candidates):
+        parser.error("--extra-candidates must be full 40-character commits")
     return arguments
 
 
 def main(argv: list[str] | None = None) -> int:
     """Run the comparison, write the records and the summary, and return a non-zero code on bad evidence."""
     arguments = parse_arguments(argv)
-    runs = build_runs(arguments.reference, arguments.candidate)
+    runs = build_runs(arguments.reference, arguments.candidate, arguments.extra_candidates)
     arguments.output_dir.mkdir(parents=True, exist_ok=True)
     sections, combined = [], []
     with tempfile.TemporaryDirectory(prefix="torch-hungarian-ab-") as scratch:
@@ -256,8 +276,9 @@ def main(argv: list[str] | None = None) -> int:
         for preset in arguments.presets.split(","):
             passes = measure(repo, runs, preset, arguments.process_rounds, Path(scratch))
             medians = [warm_medians(records) for _, records in passes]
-            comparison = compare(preset, *medians)
-            sections.append(format_comparison(comparison, arguments.gain_threshold, arguments.guard))
+            for index in range(1, len(runs) - 1):
+                comparison = compare(preset, medians[0], medians[index], medians[-1], runs[index].label)
+                sections.append(format_comparison(comparison, arguments.gain_threshold, arguments.guard))
             combined += [{**record, "ab_run": run.label} for run, records in passes for record in records]
     summary = "\n\n".join(sections)
     print(summary)

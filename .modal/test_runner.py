@@ -125,7 +125,7 @@ AB_PRESET = "ab"
 AB_TIMEOUT_SECONDS = 4 * 3600
 
 #: Tuning the comparison accepts; the revisions and presets are fixed by the lane.
-_AB_ALLOWED_ARGUMENTS = {"--process-rounds", "--gain-threshold", "--guard"}
+_AB_ALLOWED_ARGUMENTS = {"--process-rounds", "--gain-threshold", "--guard", "--extra-candidates", "--presets"}
 
 _SEPARATOR = "=" * 80
 
