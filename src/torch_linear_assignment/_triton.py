@@ -70,6 +70,7 @@ def _linear_assignment_kernel(
     IS_FP64: tl.constexpr,
     WRITE_PAIRS: tl.constexpr,
     TALL: tl.constexpr,
+    MULTI_WARP: tl.constexpr,
 ):
     """Solve one rectangular assignment problem in a single Triton program.
 
@@ -118,8 +119,9 @@ def _linear_assignment_kernel(
         exact_shift = (row_minimum > 0.0) & (row_maximum <= 2.0 * row_minimum)
         can_reduce = can_reduce & (all_forbidden | (row_minimum == 0.0) | exact_shift)
         tl.store(rowmin + reduce_row, tl.where(all_forbidden, 0.0, row_minimum))
-    # The search below reads the minima written above.
-    tl.debug_barrier()
+    # The search below reads the minima written above. EXPERIMENT: one warp needs no barrier.
+    if MULTI_WARP:
+        tl.debug_barrier()
 
     failed = False
     for current_row in tl.range(0, NUM_ROWS, num_stages=1):
@@ -264,17 +266,20 @@ def _linear_assignment_kernel(
             safe_row = tl.where(augmenting, augmenting_row, 0)
             previous_column = tl.load(col4row + safe_row)
             # Every warp must read `col4row` before any warp overwrites it below.
-            tl.debug_barrier()
+            if MULTI_WARP:
+                tl.debug_barrier()
             tl.store(row4col + safe_column, augmenting_row, mask=augmenting)
             tl.store(col4row + safe_row, augmenting_column, mask=augmenting)
             augmenting = augmenting & (augmenting_row != current_row)
             augmenting_column = tl.where(augmenting, previous_column, augmenting_column)
             augmentation_steps += 1
             # The next step reads the assignments this step wrote, from other warps.
-            tl.debug_barrier()
+            if MULTI_WARP:
+                tl.debug_barrier()
 
         # The next row consumes the assignments and potentials written above.
-        tl.debug_barrier()
+        if MULTI_WARP:
+            tl.debug_barrier()
 
     # Failed programs may share this address. The host reads it after the kernel finishes.
     tl.atomic_or(infeasible, 1, mask=failed, sem="relaxed", scope="gpu")
@@ -414,6 +419,7 @@ def _solve(
         WRITE_PAIRS=pairs is not None,
         # Only the pair output reads `TALL`; passing it otherwise would compile a second binary for tall costs.
         TALL=tall and pairs is not None,
+        MULTI_WARP=num_warps > 1,
         num_warps=num_warps,
     )
     if validation in {"full", "infeasibility_flag_only"} and bool(infeasible.item()):
