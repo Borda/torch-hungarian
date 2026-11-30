@@ -52,8 +52,8 @@ ValidationMode = Literal["full", "off", "nonfinite_only", "infeasibility_flag_on
 _VALIDATION_MODES: frozenset[str] = frozenset({"full", "off", "nonfinite_only", "infeasibility_flag_only"})
 
 
-# EXPERIMENT: the column count is a compile-time constant, the row count stays a runtime argument.
-@triton.jit(do_not_specialize=["NUM_ROWS"])
+# EXPERIMENT: row and column counts are both compile-time constants. This recompiles per distinct shape.
+@triton.jit
 def _linear_assignment_kernel(
     cost,
     u,
@@ -64,7 +64,7 @@ def _linear_assignment_kernel(
     rowmin,
     pair_rows,
     pair_columns,
-    NUM_ROWS,
+    NUM_ROWS: tl.constexpr,
     NUM_COLUMNS: tl.constexpr,
     BLOCK_N: tl.constexpr,
     IS_FP64: tl.constexpr,
