@@ -340,7 +340,7 @@ def _sections(buffer: torch.Tensor, counts: tuple[int, ...]) -> list[torch.Tenso
 # counts keep its launches on one warp.
 _MULTI_WARP_COUNT = 4
 _MULTI_WARP_MIN_BLOCK = 512
-_MULTI_WARP_MIN_ROWS = 128
+_MULTI_WARP_MIN_ROWS = 32  # EXPERIMENT: was 128
 
 
 def _warp_count(rows: int, block_n: int) -> int:
