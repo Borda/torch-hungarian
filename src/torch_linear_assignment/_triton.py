@@ -52,6 +52,19 @@ ValidationMode = Literal["full", "off", "nonfinite_only", "infeasibility_flag_on
 _VALIDATION_MODES: frozenset[str] = frozenset({"full", "off", "nonfinite_only", "infeasibility_flag_only"})
 
 
+@triton.jit
+def _prepass_row(cost, rowmin, row, lane, column_mask, NUM_COLUMNS: tl.constexpr):
+    """Store one row's finite minimum and return whether subtracting it keeps every cost exact."""
+    row_costs = tl.load(cost + row * NUM_COLUMNS + lane, mask=column_mask, other=float("inf"))
+    row_minimum = tl.min(row_costs, axis=0)
+    # Padding and forbidden edges must not participate in the finite maximum.
+    row_maximum = tl.max(tl.where(row_costs < float("inf"), row_costs, -float("inf")), axis=0)
+    all_forbidden = row_minimum == float("inf")
+    exact_shift = (row_minimum > 0.0) & (row_maximum <= 2.0 * row_minimum)
+    tl.store(rowmin + row, tl.where(all_forbidden, 0.0, row_minimum))
+    return all_forbidden | (row_minimum == 0.0) | exact_shift
+
+
 # EXPERIMENT: row and column counts are compile-time constants. This recompiles per distinct shape.
 @triton.jit
 def _linear_assignment_kernel(
@@ -110,15 +123,13 @@ def _linear_assignment_kernel(
     # when positive finite costs are within a factor of two of their row minimum.
     # If any row is unsafe, keep the original search arithmetic for the whole matrix.
     can_reduce = True
-    for reduce_row in tl.range(0, NUM_ROWS, num_stages=1):
-        row_costs = tl.load(cost + reduce_row * NUM_COLUMNS + lane, mask=column_mask, other=float("inf"))
-        row_minimum = tl.min(row_costs, axis=0)
-        # Padding and forbidden edges must not participate in the finite maximum.
-        row_maximum = tl.max(tl.where(row_costs < float("inf"), row_costs, -float("inf")), axis=0)
-        all_forbidden = row_minimum == float("inf")
-        exact_shift = (row_minimum > 0.0) & (row_maximum <= 2.0 * row_minimum)
-        can_reduce = can_reduce & (all_forbidden | (row_minimum == 0.0) | exact_shift)
-        tl.store(rowmin + reduce_row, tl.where(all_forbidden, 0.0, row_minimum))
+    # EXPERIMENT: a short pre-pass is unrolled so the compiler can overlap the independent row reductions.
+    if NUM_ROWS <= 64:
+        for reduce_row in tl.static_range(NUM_ROWS):
+            can_reduce = can_reduce & _prepass_row(cost, rowmin, reduce_row, lane, column_mask, NUM_COLUMNS)
+    else:
+        for reduce_row in tl.range(0, NUM_ROWS, num_stages=1):
+            can_reduce = can_reduce & _prepass_row(cost, rowmin, reduce_row, lane, column_mask, NUM_COLUMNS)
     # The search below reads the minima written above. EXPERIMENT: one warp needs no barrier.
     if MULTI_WARP:
         tl.debug_barrier()
