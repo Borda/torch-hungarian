@@ -18,11 +18,15 @@ on:
         type: choice
         options: ["L4", "A10", "L40S", "A100", "H100"]
       preset:
-        description: "Benchmark preset to run; all means rfdetr and wide, and readme (the README table shapes) runs only when chosen"
+        description: "Benchmark preset to run; all means rfdetr and wide, readme (the README table shapes) and ab (the ref against a reference commit, same session) run only when chosen"
         required: false
         default: "all"
         type: choice
-        options: ["all", "rfdetr", "wide", "readme"]
+        options: ["all", "rfdetr", "wide", "readme", "ab"]
+      reference:
+        description: "Full 40-character commit the ab preset compares against; the checked-out ref is the candidate, and other presets ignore this"
+        required: false
+        default: ""
       benchmark_args:
         description: "Extra benchmark arguments, such as --process-rounds 1, or --cold-cache populated to time a first call whose Triton kernels are already compiled on disk"
         required: false
@@ -43,5 +47,6 @@ jobs:
       ref: ${{ inputs.ref }}
       gpu: ${{ inputs.gpu || 'L4' }}
       preset: ${{ inputs.preset }}
+      reference: ${{ inputs.reference }}
       benchmark_args: ${{ inputs.benchmark_args }}
     secrets: inherit
