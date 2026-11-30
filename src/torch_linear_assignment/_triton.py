@@ -62,7 +62,10 @@ def _prepass_row(cost, rowmin, row, lane, column_mask, NUM_COLUMNS: tl.constexpr
     all_forbidden = row_minimum == float("inf")
     exact_shift = (row_minimum > 0.0) & (row_maximum <= 2.0 * row_minimum)
     tl.store(rowmin + row, tl.where(all_forbidden, 0.0, row_minimum))
-    return all_forbidden | (row_minimum == 0.0) | exact_shift
+    # EXPERIMENT: the same pass finds NaN and negative infinity, so the host needs no separate reduction.
+    nan_count = tl.sum((row_costs != row_costs).to(tl.int32), axis=0)
+    invalid = (nan_count > 0) | (row_minimum == -float("inf"))
+    return all_forbidden | (row_minimum == 0.0) | exact_shift, invalid
 
 
 # EXPERIMENT: row and column counts are compile-time constants. This recompiles per distinct shape.
@@ -123,13 +126,20 @@ def _linear_assignment_kernel(
     # when positive finite costs are within a factor of two of their row minimum.
     # If any row is unsafe, keep the original search arithmetic for the whole matrix.
     can_reduce = True
+    invalid = False
     # EXPERIMENT: a short pre-pass is unrolled so the compiler can overlap the independent row reductions.
     if NUM_ROWS <= 64:
         for reduce_row in tl.static_range(NUM_ROWS):
-            can_reduce = can_reduce & _prepass_row(cost, rowmin, reduce_row, lane, column_mask, NUM_COLUMNS)
+            row_ok, row_invalid = _prepass_row(cost, rowmin, reduce_row, lane, column_mask, NUM_COLUMNS)
+            can_reduce = can_reduce & row_ok
+            invalid = invalid | row_invalid
     else:
         for reduce_row in tl.range(0, NUM_ROWS, num_stages=1):
-            can_reduce = can_reduce & _prepass_row(cost, rowmin, reduce_row, lane, column_mask, NUM_COLUMNS)
+            row_ok, row_invalid = _prepass_row(cost, rowmin, reduce_row, lane, column_mask, NUM_COLUMNS)
+            can_reduce = can_reduce & row_ok
+            invalid = invalid | row_invalid
+    # Bit 1 of the shared flag marks a NaN or negative-infinite entry; the host reads it with bit 0.
+    tl.atomic_or(infeasible, 2, mask=invalid, sem="relaxed", scope="gpu")
     # The search below reads the minima written above. EXPERIMENT: one warp needs no barrier.
     if MULTI_WARP:
         tl.debug_barrier()
@@ -433,8 +443,13 @@ def _solve(
         MULTI_WARP=num_warps > 1,
         num_warps=num_warps,
     )
-    if validation in {"full", "infeasibility_flag_only"} and bool(infeasible.item()):
-        raise ValueError("cost matrix is infeasible")
+    if validation != "off":
+        # One read serves both checks: bit 1 is an invalid entry, bit 0 an infeasible problem.
+        flags = int(infeasible.item())
+        if flags & 2 and validation in {"full", "nonfinite_only"}:
+            raise ValueError("matrix contains invalid numeric entries")
+        if flags & 1 and validation in {"full", "infeasibility_flag_only"}:
+            raise ValueError("cost matrix is infeasible")
     return col4row.view(batch_size, rows), row4col.view(batch_size, columns)
 
 
@@ -447,8 +462,7 @@ def _prepare(cost: torch.Tensor, validation: ValidationMode) -> torch.Tensor:
         raise ValueError("Triton linear assignment requires a CUDA tensor.")
     if cost.is_complex():
         raise TypeError("Complex costs are not supported.")
-    if validation in {"full", "nonfinite_only"}:
-        _reject_invalid_numeric_entries(cost)
+    # EXPERIMENT: the kernel checks for NaN and negative infinity; see `_solve`.
     return _solver_cost_dtype(cost)
 
 
