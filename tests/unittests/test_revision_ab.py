@@ -94,11 +94,11 @@ def test_build_runs_places_extra_candidates_between_the_candidate_and_the_repeat
 def test_parse_arguments_splits_and_checks_extra_candidates() -> None:
     """Extra candidates must be full commits, like the main two."""
     arguments = ab.parse_arguments(
-        ["--reference", REFERENCE, "--candidate", CANDIDATE, "--extra-candidates", f"{'c' * 40},{'d' * 40}"]
+        [f"--reference={REFERENCE}", f"--candidate={CANDIDATE}", f"--extra-candidates={'c' * 40},{'d' * 40}"]
     )
     assert arguments.extra_candidates == ("c" * 40, "d" * 40)
     with pytest.raises(SystemExit):
-        ab.parse_arguments(["--reference", REFERENCE, "--candidate", CANDIDATE, "--extra-candidates", "abc"])
+        ab.parse_arguments([f"--reference={REFERENCE}", f"--candidate={CANDIDATE}", "--extra-candidates=abc"])
 
 
 def test_format_comparison_names_an_extra_candidate() -> None:
@@ -222,8 +222,8 @@ def test_format_comparison_lists_shapes_summary_and_verdict() -> None:
 def test_parse_arguments_requires_full_commits() -> None:
     """A short commit could name a different object later, so the command line refuses it."""
     with pytest.raises(SystemExit):
-        ab.parse_arguments(["--reference", "abc1234", "--candidate", CANDIDATE])
-    arguments = ab.parse_arguments(["--reference", REFERENCE, "--candidate", CANDIDATE])
+        ab.parse_arguments(["--reference=abc1234", f"--candidate={CANDIDATE}"])
+    arguments = ab.parse_arguments([f"--reference={REFERENCE}", f"--candidate={CANDIDATE}"])
     assert arguments.process_rounds == 3 and arguments.presets == "rfdetr,wide"
 
 
@@ -239,9 +239,10 @@ def test_run_preset_checks_out_the_revision_and_runs_from_its_own_source(
     checkout, benchmark = calls
     assert checkout[0][-3:] == ["-q", "--detach", CANDIDATE]
     command, kwargs = benchmark
-    assert command[1:3] == ["tests/benchmark.py", "--preset"] and "rfdetr" in command
-    assert command[command.index("--backends") + 1] == ab.BACKEND
-    assert command[command.index("--validation-modes") + 1] == ab.VALIDATION
+    assert command[1:3] == ["tests/benchmark.py", "--preset=rfdetr"]
+    assert f"--backends={ab.BACKEND}" in command
+    assert f"--validation-modes={ab.VALIDATION}" in command
+    assert f"--output={tmp_path / 'out.jsonl'}" in command
     assert kwargs["cwd"] == tmp_path
     assert kwargs["env"]["PYTHONPATH"].split(":")[0] == str(tmp_path / "src")
     assert "TLA_BENCHMARK_SOURCE_PATH" not in kwargs["env"] and "TLA_BENCHMARK_GIT_REVISION" not in kwargs["env"]

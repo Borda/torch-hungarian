@@ -434,12 +434,9 @@ def run_revision_ab(reference: str, candidate: str, benchmark_args: str = "") ->
     command = [
         sys.executable,
         "tests/revision_ab.py",
-        "--reference",
-        reference,
-        "--candidate",
-        candidate,
-        "--output-dir",
-        str(output_dir),
+        f"--reference={reference}",
+        f"--candidate={candidate}",
+        f"--output-dir={output_dir}",
         *extra_args,
     ]
     print(f"{_SEPARATOR}\nRUNNING: {' '.join(command)}\n{_SEPARATOR}")

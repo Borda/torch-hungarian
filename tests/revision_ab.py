@@ -217,14 +217,14 @@ def run_preset(repo: Path, run: Run, preset: str, rounds: int, output: Path) -> 
     command = [
         sys.executable,
         "tests/benchmark.py",
-        *("--preset", preset),
-        *("--backends", BACKEND),
-        *("--validation-modes", VALIDATION),
-        *("--dtypes", "float32"),
-        *("--process-rounds", str(rounds)),
-        *("--expect-implementation", "triton"),
-        *("--label", RUN_LABEL),
-        *("--output", str(output)),
+        f"--preset={preset}",
+        f"--backends={BACKEND}",
+        f"--validation-modes={VALIDATION}",
+        "--dtypes=float32",
+        f"--process-rounds={rounds}",
+        "--expect-implementation=triton",
+        f"--label={RUN_LABEL}",
+        f"--output={output}",
     ]
     subprocess.run(command, cwd=repo, env=environment, check=True)
 
