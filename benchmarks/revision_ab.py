@@ -39,6 +39,14 @@ RUN_LABEL = "revision-ab"
 #: Presets the comparison runs; the first is where the gain is gated, the second where nothing may slow down.
 PRESETS = ("rfdetr", "wide")
 
+#: The workload each gated preset must cover before a verdict can pass. It is defined here, not read
+#: from the measured revision's script, because an old or altered revision could silently shrink its own
+#: preset and every pass would then omit the same shapes. ``test_benchmark.py`` pins it to the script.
+PRESET_SHAPES: dict[str, frozenset[tuple[int, int, int]]] = {
+    "rfdetr": frozenset((batch, 300, tasks) for batch in (52, 208, 624) for tasks in (1, 2, 5, 10, 20, 30)),
+    "wide": frozenset({(208, 300, 300), (208, 300, 600), (208, 512, 512), (832, 300, 60)}),
+}
+
 #: The lane that is compared: the public call with full validation.
 BACKEND = "public_cuda"
 VALIDATION = "full"
@@ -233,13 +241,22 @@ def compare(
     )
 
 
+def missing_shapes(comparison: Comparison) -> list[Shape]:
+    """Shapes of the preset's workload that the comparison lacks, plus compared shapes outside it.
+
+    An unknown preset has no workload, so every compared shape is outside it.
+    """
+    return sorted(PRESET_SHAPES.get(comparison.preset, frozenset()) ^ set(comparison.candidate))
+
+
 def verdict(comparison: Comparison, gain_threshold: float, guard: float) -> str:
     """State whether a comparison passes: a gain on the gated preset, no slowdown on the guard preset.
 
     The RF-DETR gain must exceed the median absolute per-shape reference drift. Other presets
-    use the worst candidate ratio. A partial overlap only supports a diagnostic table.
+    use the worst candidate ratio. A subset of the preset's workload, whether the passes disagree or
+    all omit the same shapes, only supports a diagnostic table.
     """
-    if comparison.skipped:
+    if comparison.skipped or missing_shapes(comparison):
         return f"INCOMPLETE: {comparison.preset} lacks full matched shape coverage"
     median = statistics.median(comparison.candidate.values())
     drift = statistics.median(abs(ratio - 1.0) for ratio in comparison.repeat.values())
@@ -268,6 +285,9 @@ def format_comparison(comparison: Comparison, gain_threshold: float, guard: floa
     if comparison.skipped:
         shapes = ", ".join(" x ".join(map(str, shape)) for shape in comparison.skipped)
         lines.append(f"Shapes measured by only one revision: {shapes}")
+    if missing := missing_shapes(comparison):
+        shapes = ", ".join(" x ".join(map(str, shape)) for shape in missing)
+        lines.append(f"Shapes outside the {comparison.preset} workload or missing from it: {shapes}")
     lines.append(verdict(comparison, gain_threshold, guard))
     return "\n".join(lines)
 

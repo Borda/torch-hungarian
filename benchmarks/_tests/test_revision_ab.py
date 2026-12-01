@@ -208,8 +208,38 @@ def test_compare_rejects_disagreeing_passes() -> None:
 
 
 def _comparison(preset: str, candidate: float, repeat: float = 1.0) -> object:
-    shapes = [(1, 300, 1), (1, 300, 2), (1, 300, 3)]
+    """A comparison over the preset's complete workload, every shape at the same ratio."""
+    shapes = sorted(ab.PRESET_SHAPES[preset])
     return ab.Comparison(preset, dict.fromkeys(shapes, candidate), dict.fromkeys(shapes, repeat), [])
+
+
+def test_preset_workloads_have_the_documented_size() -> None:
+    """The gated workloads are 18 RF-DETR shapes and 4 wide shapes."""
+    assert {name: len(shapes) for name, shapes in ab.PRESET_SHAPES.items()} == {"rfdetr": 18, "wide": 4}
+    assert tuple(ab.PRESET_SHAPES) == ab.PRESETS
+
+
+@pytest.mark.parametrize("preset", ["rfdetr", "wide"])
+def test_verdict_is_incomplete_when_every_pass_omits_the_same_shape(preset: str) -> None:
+    """Reference, candidate and repeat agreeing on a subset is still a subset: no passing verdict."""
+    shapes = sorted(ab.PRESET_SHAPES[preset])[:-1]
+    ratios = dict.fromkeys(shapes, 0.5)
+    comparison = ab.compare(preset, ratios, ratios, ratios)
+    assert comparison.skipped == []
+    assert ab.verdict(comparison, 0.90, 1.03).startswith("INCOMPLETE")
+    assert "missing from it" in ab.format_comparison(comparison, 0.90, 1.03)
+
+
+def test_verdict_is_incomplete_for_a_single_shape_and_for_shapes_outside_the_workload() -> None:
+    """One shape cannot pass, and neither can a full workload that also carries a foreign shape."""
+    one = {(52, 300, 1): 1.0}
+    assert ab.verdict(ab.compare("rfdetr", one, {(52, 300, 1): 0.5}, one), 0.90, 1.03).startswith("INCOMPLETE")
+    complete = _comparison("rfdetr", 0.5)
+    extra = ab.Comparison("rfdetr", {**complete.candidate, (1, 1, 1): 0.5}, complete.repeat, [])
+    assert ab.verdict(extra, 0.90, 1.03).startswith("INCOMPLETE")
+    assert ab.verdict(ab.Comparison("other", {(1, 1, 1): 0.5}, {(1, 1, 1): 1.0}, []), 0.90, 1.03).startswith(
+        "INCOMPLETE"
+    )
 
 
 def test_verdict_requires_a_gain_above_the_threshold_and_the_drift() -> None:
@@ -222,14 +252,16 @@ def test_verdict_requires_a_gain_above_the_threshold_and_the_drift() -> None:
 def test_verdict_for_the_guard_preset_looks_at_the_worst_shape() -> None:
     """Nothing outside the gated preset may slow down by more than the guard."""
     assert ab.verdict(_comparison("wide", 1.02), 0.90, 1.03).startswith("PASS")
-    slow = ab.Comparison("wide", {(1, 1, 1): 0.9, (1, 1, 2): 1.05}, {(1, 1, 1): 1.0, (1, 1, 2): 1.0}, [])
+    complete = _comparison("wide", 0.9)
+    slowest = max(complete.candidate)
+    slow = ab.Comparison("wide", {**complete.candidate, slowest: 1.05}, complete.repeat, [])
     assert ab.verdict(slow, 0.90, 1.03).startswith("FAIL")
 
 
 def test_format_comparison_lists_shapes_summary_and_verdict() -> None:
     """The text a reader sees names every shape, the median, the worst ratio and the verdict."""
     text = ab.format_comparison(_comparison("rfdetr", 0.88), 0.90, 1.03)
-    assert "1 x 300 x 2" in text
+    assert "52 x 300 x 2" in text and "624 x 300 x 30" in text
     assert "median" in text and "worst" in text and "PASS: rfdetr" in text
 
 
@@ -314,10 +346,11 @@ def test_comparison_rejects_mismatched_measurement_protocol(tmp_path: Path, chan
 
 def test_opposing_shape_drift_cannot_cancel() -> None:
     """A direction change between shapes cannot erase evidence of drift."""
-    shapes = [(52, 300, tasks) for tasks in (1, 2, 5, 10)]
+    shapes = sorted(ab.PRESET_SHAPES["rfdetr"])
+    half = len(shapes) // 2
     reference = dict.fromkeys(shapes, 1.0)
-    candidate = dict(zip(shapes, (0.70, 0.70, 1.0, 1.0)))
-    repeat = dict(zip(shapes, (0.70, 0.70, 1.30, 1.30)))
+    candidate = {shape: 0.70 if index < half else 1.0 for index, shape in enumerate(shapes)}
+    repeat = {shape: 0.70 if index < half else 1.30 for index, shape in enumerate(shapes)}
     assert ab.verdict(ab.compare("rfdetr", reference, candidate, repeat), 0.90, 1.03).startswith("FAIL")
 
 
