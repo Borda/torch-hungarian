@@ -38,7 +38,7 @@ jobs:
         uv pip list --system
 
     - name: Test package
-      run: python -m pytest tests/unittests/ benchmarks/unittests/
+      run: python -m pytest tests/unittests/ benchmarks/_tests/
 
     - name: Run CPU-only benchmark diagnostic
       id: benchmark

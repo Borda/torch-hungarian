@@ -60,7 +60,7 @@ check-rfdetr:
 	TLA_CHECKOUT="$(CURDIR)" "$$python_path" -c "import importlib.metadata as m, os; from pathlib import Path; import torch_linear_assignment as package, rfdetr.models.matcher, rfdetr.models._assignment; origin = Path(package.__file__).resolve(); checkout = Path(os.environ['TLA_CHECKOUT']).resolve(); expected = checkout / 'src/torch_linear_assignment/__init__.py'; assert origin == expected, f'torch_linear_assignment is not imported from the checkout: {origin}'; version = m.version('rfdetr'); assert version == '1.12.1', version; print(f'rfdetr {version} | torch_linear_assignment from {origin}')"
 
 test: install-dev
-	$(PYTHON) -m pytest tests/unittests/ benchmarks/unittests/ -v
+	$(PYTHON) -m pytest tests/unittests/ benchmarks/_tests/ -v
 
 test-rfdetr: check-rfdetr
 	$(PYTHON) -m pytest tests/integrations/test_rfdetr.py tests/integrations/test_rfdetr_gpu.py -v
