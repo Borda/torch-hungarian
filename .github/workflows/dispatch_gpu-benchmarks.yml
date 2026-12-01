@@ -28,7 +28,7 @@ on:
         required: false
         default: ""
       benchmark_args:
-        description: "Extra benchmark arguments, such as --process-rounds 1, or --cold-cache populated to time a first call whose Triton kernels are already compiled on disk"
+        description: "Extra arguments for the selected preset. Use --process-rounds 1 for a short run. Only single-revision presets accept --cold-cache populated"
         required: false
         default: ""
 

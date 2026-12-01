@@ -32,7 +32,7 @@ on:
         type: string
         default: ""
       benchmark_args:
-        description: "Extra benchmark arguments, such as --process-rounds 1, or --cold-cache populated to time a first call whose Triton kernels are already compiled on disk"
+        description: "Extra arguments for the selected preset. Use --process-rounds 1 for a short run. Only single-revision presets accept --cold-cache populated"
         required: false
         type: string
         default: ""
@@ -111,10 +111,11 @@ jobs:
         # A workload revision from before the runner was renamed still has the old file name.
         runner=.modal/runner.py
         [ -f "$runner" ] || runner=.modal/test_runner.py
-        modal run "$runner" \
-          --benchmark-preset "$PRESET" \
-          --benchmark-args="$BENCHMARK_ARGS" \
-          --ab-reference="$AB_REFERENCE"
+        args=(--benchmark-preset "$PRESET" --benchmark-args="$BENCHMARK_ARGS")
+        if [ "$PRESET" = ab ]; then
+          args+=(--ab-reference="$AB_REFERENCE")
+        fi
+        modal run "$runner" "${args[@]}"
 
     - name: Upload the benchmark results
       if: always()

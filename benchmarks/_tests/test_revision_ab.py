@@ -2,9 +2,12 @@
 
 import importlib.util
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 from types import ModuleType
+from unittest.mock import patch
 
 import pytest
 
@@ -38,6 +41,14 @@ def _record(
         "backend": ab.BACKEND,
         "validation_mode": ab.VALIDATION,
         "input_dtype": "float32",
+        "seed": 320,
+        "input_sha256": "d" * 64,
+        "measurement_scope": {
+            "kind": "device_resident_solver_latency",
+            "included": ["solver execution"],
+            "excluded": ["input generation"],
+        },
+        "timing": {"warm_ms": {"warmup": 3, "n": 10, "timer": "wall_clock_plus_cuda_sync"}},
         "process_isolated": True,
         "implementation": "triton",
         "parity": {"exact": True},
@@ -183,6 +194,9 @@ def test_compare_divides_by_the_reference_and_skips_unshared_shapes() -> None:
     assert comparison.candidate == {(1, 300, 1): 0.5, (1, 300, 2): 1.0}
     assert comparison.repeat == {(1, 300, 1): pytest.approx(1.1), (1, 300, 2): 1.0}
     assert comparison.skipped == [(1, 300, 3)]
+    report = ab.format_comparison(comparison, 0.90, 1.03)
+    assert "Shapes measured by only one revision: 1 x 300 x 3" in report
+    assert "INCOMPLETE: rfdetr" in report
 
 
 def test_compare_rejects_disagreeing_passes() -> None:
@@ -231,13 +245,13 @@ def test_parse_arguments_requires_full_commits() -> None:
     ("present", "expected"),
     [
         pytest.param(["benchmarks/benchmark.py"], "benchmarks/benchmark.py", id="current-layout"),
-        pytest.param(["tests/benchmark.py"], "tests/benchmark.py", id="release-0.1.0-layout"),
+        pytest.param(["tests/benchmark.py"], "tests/benchmark.py", id="historical-layout"),
         pytest.param(["benchmarks/benchmark.py", "tests/benchmark.py"], "benchmarks/benchmark.py", id="newest-wins"),
         pytest.param([], "benchmarks/benchmark.py", id="neither-defaults-to-current"),
     ],
 )
 def test_benchmark_script_finds_the_layout_of_each_revision(tmp_path: Path, present: list[str], expected: str) -> None:
-    """The comparison must run revisions that predate the benchmarks directory, such as the release 0.1.0."""
+    """The comparison locates the benchmark under either supported directory."""
     for script in present:
         (tmp_path / script).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / script).write_text("")
@@ -273,5 +287,115 @@ def test_run_preset_checks_out_the_revision_and_runs_from_its_own_source(
     assert f"--validation-modes={ab.VALIDATION}" in command
     assert f"--output={tmp_path / 'out.jsonl'}" in command
     assert kwargs["cwd"] == tmp_path
-    assert kwargs["env"]["PYTHONPATH"].split(":")[0] == str(tmp_path / "src")
+    assert kwargs["env"]["PYTHONPATH"].split(os.pathsep)[0] == str(tmp_path / "src")
     assert "TLA_BENCHMARK_SOURCE_PATH" not in kwargs["env"] and "TLA_BENCHMARK_GIT_REVISION" not in kwargs["env"]
+
+
+@pytest.mark.parametrize(
+    ("change", "field"),
+    [
+        pytest.param({"input_sha256": "e" * 64}, "input_sha256", id="different-input"),
+        pytest.param(
+            {"timing": {"warm_ms": {"warmup": 4, "n": 10, "timer": "wall_clock_plus_cuda_sync"}}},
+            "warmup",
+            id="different-warmup",
+        ),
+    ],
+)
+def test_comparison_rejects_mismatched_measurement_protocol(tmp_path: Path, change: dict, field: str) -> None:
+    """Different inputs or timing settings cannot qualify for a comparison."""
+    shape = (52, 300, 1)
+    reference = ab.measurement_protocols([_record(tmp_path, REFERENCE, shape, 0)])
+    candidate = ab.measurement_protocols([_record(tmp_path, CANDIDATE, shape, 0, **change)])
+    ab.check_matching_protocols(reference, reference, "rfdetr", "repeat")
+    with pytest.raises(ValueError, match=field):
+        ab.check_matching_protocols(reference, candidate, "rfdetr", "candidate")
+
+
+def test_opposing_shape_drift_cannot_cancel() -> None:
+    """A direction change between shapes cannot erase evidence of drift."""
+    shapes = [(52, 300, tasks) for tasks in (1, 2, 5, 10)]
+    reference = dict.fromkeys(shapes, 1.0)
+    candidate = dict(zip(shapes, (0.70, 0.70, 1.0, 1.0)))
+    repeat = dict(zip(shapes, (0.70, 0.70, 1.30, 1.30)))
+    assert ab.verdict(ab.compare("rfdetr", reference, candidate, repeat), 0.90, 1.03).startswith("FAIL")
+
+
+@patch.object(ab.subprocess, "run", autospec=True)
+def test_failed_pass_archives_child_records_and_previous_pass(tmp_run, tmp_path: Path) -> None:
+    """Diagnostic records are available when the candidate subprocess exits nonzero."""
+    repo = tmp_path.resolve()
+    output_dir = repo / "passes"
+    output_dir.mkdir()
+    combined = repo / "combined.jsonl"
+    runs = ab.build_runs(REFERENCE, CANDIDATE)
+
+    def simulate_child(command, **kwargs):
+        """Return checkout success, then emit the child process's diagnostic or measured records."""
+        if command[0] == "git":
+            return subprocess.CompletedProcess(command, 0)
+        output = Path(next(arg.split("=", 1)[1] for arg in command if arg.startswith("--output=")))
+        if f"-0-{REFERENCE[:12]}" in output.name:
+            _write(output, _good_records(repo))
+            return subprocess.CompletedProcess(command, 0)
+        _write(output, [{"status": "identity_failed", "details": ["parity check failed"]}])
+        raise subprocess.CalledProcessError(1, command)
+
+    tmp_run.side_effect = simulate_child
+    with pytest.raises(subprocess.CalledProcessError) as raised:
+        ab.measure(repo, runs, "rfdetr", ROUNDS, output_dir, combined)
+    records = [json.loads(line) for line in combined.read_text().splitlines()]
+    assert raised.value.returncode == 1
+    assert len(records) == 8
+    assert records[0]["ab_revision"] == REFERENCE and records[0]["status"] == "measured"
+    assert records[-2]["ab_revision"] == CANDIDATE and records[-2]["status"] == "identity_failed"
+    assert records[-1]["status"] == "ab_pass_failed"
+
+
+@patch.object(ab.subprocess, "run", autospec=True)
+def test_incompatible_historical_layout_fails_before_measurement(checkout, tmp_path: Path) -> None:
+    """A revision without a src-layout package fails before launching its benchmark."""
+    script = tmp_path / "tests" / "benchmark.py"
+    script.parent.mkdir()
+    script.touch()
+    with pytest.raises(ValueError, match="incompatible benchmark.*src/torch_linear_assignment"):
+        ab.check_benchmark_compatibility(tmp_path, ab.Run("reference", REFERENCE), ["rfdetr"])
+    checkout.assert_called_once()
+
+
+def test_historical_measurement_scope_matches_validation_annotations(tmp_path: Path) -> None:
+    """New validation labels fit the historical full public-call timing boundary."""
+    shape = (52, 300, 1)
+    historical = _record(tmp_path, REFERENCE, shape, 0)
+    scope = historical["measurement_scope"]
+    annotated = {
+        **scope,
+        "included": [*scope["included"], "in-kernel validation", "checked-mode validation outside the kernel"],
+    }
+    earlier = ab.measurement_protocols([historical])
+    current = ab.measurement_protocols([_record(tmp_path, CANDIDATE, shape, 0, measurement_scope=annotated)])
+    different = ab.measurement_protocols(
+        [_record(tmp_path, CANDIDATE, shape, 0, measurement_scope={**annotated, "excluded": []})]
+    )
+    ab.check_matching_protocols(earlier, current, "rfdetr", "candidate")
+    with pytest.raises(ValueError, match="measurement_scope"):
+        ab.check_matching_protocols(earlier, different, "rfdetr", "candidate")
+
+
+@patch.object(ab.subprocess, "run", autospec=True)
+def test_historical_benchmark_rejects_unknown_preset_during_preflight(runner, tmp_path: Path) -> None:
+    """A historical CLI can support A/B options and lack a requested workload."""
+    script = tmp_path / "tests" / "benchmark.py"
+    source = tmp_path / "src" / "torch_linear_assignment" / "assignment.py"
+    script.parent.mkdir()
+    source.parent.mkdir(parents=True)
+    script.touch()
+    source.touch()
+    help_text = (
+        "--preset {rfdetr,wide} --backends --validation-modes --dtypes --process-rounds "
+        "--expect-implementation --label --output"
+    )
+    runner.side_effect = [subprocess.CompletedProcess([], 0), subprocess.CompletedProcess([], 0, stdout=help_text)]
+    with pytest.raises(ValueError, match="unsupported presets readme"):
+        ab.check_benchmark_compatibility(tmp_path, ab.Run("reference", REFERENCE), ["rfdetr", "readme"])
+    assert runner.call_args.args[0][-1] == "--help"

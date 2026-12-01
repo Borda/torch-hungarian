@@ -22,6 +22,7 @@ import argparse
 import json
 import math
 import os
+import re
 import statistics
 import subprocess
 import sys
@@ -45,11 +46,11 @@ VALIDATION = "full"
 #: Environment variables that would point the harness at another checkout or revision.
 _FOREIGN_ENVIRONMENT = ("TLA_BENCHMARK_SOURCE_PATH", "TLA_BENCHMARK_GIT_REVISION")
 
-#: Where a revision keeps its benchmark script, newest layout first. Revisions up to the release 0.1.0
-#: kept it under ``tests/``, and the comparison must still run them.
+#: The current layout and the location used by compatible historical revisions.
 _BENCHMARK_SCRIPTS = ("benchmarks/benchmark.py", "tests/benchmark.py")
 
 Shape = tuple[int, int, int]
+_PACKAGE_SOURCE = Path("src/torch_linear_assignment/assignment.py")
 
 
 def benchmark_script(repo: Path) -> str:
@@ -96,8 +97,7 @@ def _check_record(record: object, revision: str, repo: Path, rounds: int, path: 
         "isolation": record["process_isolated"] is True,
         "clean checkout": source["benchmark_git_dirty"] == "clean",
         "benchmark path": Path(source["benchmark_path"]) == (repo / benchmark_script(repo)).resolve(),
-        "package origin": Path(source["assignment_module_origin"])
-        == (repo / "src/torch_linear_assignment/assignment.py").resolve(),
+        "package origin": Path(source["assignment_module_origin"]) == (repo / _PACKAGE_SOURCE).resolve(),
         "implementation": record.get("implementation") == "triton",
         "parity": record["parity"].get("exact") is True,
         "rounds": stats["status"] == "measured" and stats["rounds"] == list(range(rounds)),
@@ -150,6 +150,51 @@ def warm_medians(records: list[dict]) -> dict[Shape, float]:
     return {shape_of(r): r["process_statistics"]["warm_median_ms"]["median"] for r in records}
 
 
+def measurement_protocols(records: list[dict]) -> dict[Shape, dict]:
+    """Collect comparable workload and timing fields for each shape and check round agreement."""
+    protocols = {}
+    for record in records:
+        shape = shape_of(record)
+        try:
+            warm = record["timing"]["warm_ms"]
+            scope = record["measurement_scope"]
+            # The newer producer labels validation substeps within the same full public-call boundary.
+            validation_annotations = {"in-kernel validation", "checked-mode validation outside the kernel"}
+            scope = {
+                **scope,
+                "included": sorted(set(scope["included"]) - validation_annotations),
+                "excluded": sorted(scope["excluded"]),
+            }
+            protocol = {
+                "input_sha256": record["input_sha256"],
+                "seed": record["seed"],
+                "measurement_scope": scope,
+                "warmup": warm["warmup"],
+                "repetitions": warm["n"],
+                "timer": warm["timer"],
+            }
+            if not isinstance(protocol["input_sha256"], str) or not re.fullmatch(
+                r"[a-f0-9]{64}", protocol["input_sha256"]
+            ):
+                raise ValueError(f"Missing or invalid input digest for shape {shape}")
+            if any(value is None for value in protocol.values()):
+                raise ValueError(f"Incomplete measurement protocol for shape {shape}")
+        except KeyError as error:
+            raise ValueError(f"Missing measurement protocol field {error} for shape {shape}") from error
+        if protocols.setdefault(shape, protocol) != protocol:
+            raise ValueError(f"Process rounds measured different inputs or timing settings for shape {shape}")
+    return protocols
+
+
+def check_matching_protocols(reference: dict[Shape, dict], other: dict[Shape, dict], preset: str, label: str) -> None:
+    """Reject differing measurement settings where the two passes measured a common shape."""
+    for shape in sorted(reference.keys() & other.keys()):
+        different = [key for key, value in reference[shape].items() if other[shape][key] != value]
+        if different:
+            joined = ", ".join(different)
+            raise ValueError(f"{preset} {label} differs from the reference for shape {shape}: {joined}")
+
+
 class Comparison(NamedTuple):
     """Per-shape ratios of the candidate and of the reference repeat to the reference."""
 
@@ -191,12 +236,13 @@ def compare(
 def verdict(comparison: Comparison, gain_threshold: float, guard: float) -> str:
     """State whether a comparison passes: a gain on the gated preset, no slowdown on the guard preset.
 
-    The gated preset (the first one) passes when the median ratio is at most ``gain_threshold`` and the gain
-    is larger than the drift of the reference repeat. Every other preset passes when no shape is above
-    ``guard``.
+    The RF-DETR gain must exceed the median absolute per-shape reference drift. Other presets
+    use the worst candidate ratio. A partial overlap only supports a diagnostic table.
     """
+    if comparison.skipped:
+        return f"INCOMPLETE: {comparison.preset} lacks full matched shape coverage"
     median = statistics.median(comparison.candidate.values())
-    drift = abs(statistics.median(comparison.repeat.values()) - 1.0)
+    drift = statistics.median(abs(ratio - 1.0) for ratio in comparison.repeat.values())
     if comparison.preset == PRESETS[0]:
         gain = 1.0 - median
         passed = median <= gain_threshold and gain > drift
@@ -220,16 +266,53 @@ def format_comparison(comparison: Comparison, gain_threshold: float, guard: floa
     lines.append(f"{'median':<26}{statistics.median(candidate):>11.3f}{statistics.median(repeat):>9.3f}")
     lines.append(f"{'worst':<26}{max(candidate):>11.3f}{max(repeat):>9.3f}")
     if comparison.skipped:
-        lines.append(f"Shapes measured by only one revision, not compared: {len(comparison.skipped)}")
+        shapes = ", ".join(" x ".join(map(str, shape)) for shape in comparison.skipped)
+        lines.append(f"Shapes measured by only one revision: {shapes}")
     lines.append(verdict(comparison, gain_threshold, guard))
     return "\n".join(lines)
 
 
-def run_preset(repo: Path, run: Run, preset: str, rounds: int, output: Path) -> None:
-    """Check out ``run.revision`` and run one preset from that checkout, with its own source on the path."""
+def _checkout_benchmark(repo: Path, run: Run) -> dict[str, str]:
+    """Select the immutable revision and make its package the first import source."""
     subprocess.run(["git", "-C", str(repo), "checkout", "-q", "--detach", run.revision], check=True)
     environment = {key: value for key, value in os.environ.items() if key not in _FOREIGN_ENVIRONMENT}
     environment["PYTHONPATH"] = os.pathsep.join(filter(None, [str(repo / "src"), environment.get("PYTHONPATH", "")]))
+    return environment
+
+
+def check_benchmark_compatibility(repo: Path, run: Run, presets: list[str]) -> None:
+    """Check each revision can produce this comparison's evidence before starting measurements."""
+    environment = _checkout_benchmark(repo, run)
+    script = benchmark_script(repo)
+    prefix = f"{run.label} {run.revision} has an incompatible benchmark"
+    if not (repo / script).is_file() or not (repo / _PACKAGE_SOURCE).is_file():
+        raise ValueError(f"{prefix}: expected a benchmark script and {_PACKAGE_SOURCE.as_posix()}")
+    help_result = subprocess.run(
+        [sys.executable, script, "--help"], cwd=repo, env=environment, capture_output=True, text=True, check=False
+    )
+    if help_result.returncode:
+        raise ValueError(f"{prefix}: cannot read CLI help: {help_result.stderr.strip()}")
+    required = {
+        "--preset",
+        "--backends",
+        "--validation-modes",
+        "--dtypes",
+        "--process-rounds",
+        "--expect-implementation",
+        "--label",
+        "--output",
+    }
+    available = set(re.findall(r"--[a-z][a-z-]+", help_result.stdout))
+    if missing := sorted(required - available):
+        raise ValueError(f"{prefix}: missing CLI options {', '.join(missing)}")
+    choices = re.search(r"--preset(?:[ =]+)\{([^}]+)\}", help_result.stdout)
+    if choices and (unsupported := set(presets) - set(choices[1].split(","))):
+        raise ValueError(f"{prefix}: unsupported presets {', '.join(sorted(unsupported))}")
+
+
+def run_preset(repo: Path, run: Run, preset: str, rounds: int, output: Path) -> None:
+    """Check out ``run.revision`` and run one preset from that checkout, with its own source on the path."""
+    environment = _checkout_benchmark(repo, run)
     command = [
         sys.executable,
         benchmark_script(repo),
@@ -245,13 +328,40 @@ def run_preset(repo: Path, run: Run, preset: str, rounds: int, output: Path) -> 
     subprocess.run(command, cwd=repo, env=environment, check=True)
 
 
-def measure(repo: Path, runs: list[Run], preset: str, rounds: int, directory: Path) -> list[tuple[Run, list[dict]]]:
-    """Run every pass of one preset and return each pass's validated records."""
+def _archive_pass(combined: Path, output: Path, run: Run, preset: str, error: Exception | None) -> None:
+    """Save both available records and failure context before the scratch files disappear."""
+    identity = {"ab_run": run.label, "ab_revision": run.revision, "ab_preset": preset}
+    with combined.open("a", encoding="utf-8") as destination:
+        if output.is_file():
+            for line in output.read_text(encoding="utf-8", errors="replace").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError:
+                    record = None
+                if not isinstance(record, dict):
+                    record = {"status": "invalid_record", "raw_record": line}
+                destination.write(json.dumps({**record, **identity}) + "\n")
+        if error is not None:
+            destination.write(json.dumps({"status": "ab_pass_failed", "details": [str(error)], **identity}) + "\n")
+
+
+def measure(
+    repo: Path, runs: list[Run], preset: str, rounds: int, directory: Path, combined: Path
+) -> list[tuple[Run, list[dict]]]:
+    """Measure each pass, preserving available evidence even when a pass raises."""
     passes = []
     for index, run in enumerate(runs):
         output = directory / f"ab-{preset}-{index}-{run.revision[:12]}.jsonl"
-        run_preset(repo, run, preset, rounds, output)
-        passes.append((run, validated_records(output, run.revision, repo, rounds)))
+        try:
+            run_preset(repo, run, preset, rounds, output)
+            records = validated_records(output, run.revision, repo, rounds)
+        except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
+            _archive_pass(combined, output, run, preset, error)
+            raise
+        _archive_pass(combined, output, run, preset, None)
+        passes.append((run, records))
     return passes
 
 
@@ -265,7 +375,11 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
         default="",
         help="comma-separated full commits measured in the same session, after the candidate",
     )
-    parser.add_argument("--presets", default=",".join(PRESETS), help="comma-separated; the first is gated for a gain")
+    parser.add_argument(
+        "--presets",
+        default=",".join(PRESETS),
+        help="comma-separated; rfdetr uses the gain threshold and other presets use the slowdown guard",
+    )
     parser.add_argument("--process-rounds", type=int, default=3)
     parser.add_argument("--gain-threshold", type=float, default=0.90, help="largest median ratio that counts as a gain")
     parser.add_argument("--guard", type=float, default=1.03, help="largest ratio any other preset may show")
@@ -284,22 +398,29 @@ def main(argv: list[str] | None = None) -> int:
     """Run the comparison, write the records and the summary, and return a non-zero code on bad evidence."""
     arguments = parse_arguments(argv)
     runs = build_runs(arguments.reference, arguments.candidate, arguments.extra_candidates)
+    presets = arguments.presets.split(",")
     arguments.output_dir.mkdir(parents=True, exist_ok=True)
-    sections, combined = [], []
+    summary_path = arguments.output_dir / "benchmark-ab.txt"
+    combined = arguments.output_dir / "benchmark-ab.jsonl"
+    summary_path.unlink(missing_ok=True)
+    combined.write_text("", encoding="utf-8")
+    sections = []
     with tempfile.TemporaryDirectory(prefix="torch-hungarian-ab-") as scratch:
         repo = Path(scratch) / "repo"
         subprocess.run(["git", "clone", "-q", arguments.repo_url, str(repo)], check=True)
-        for preset in arguments.presets.split(","):
-            passes = measure(repo, runs, preset, arguments.process_rounds, Path(scratch))
+        for run in runs[:-1]:
+            check_benchmark_compatibility(repo, run, presets)
+        for preset in presets:
+            passes = measure(repo, runs, preset, arguments.process_rounds, Path(scratch), combined)
+            protocols = [measurement_protocols(records) for _, records in passes]
+            for (run, _), protocol in zip(passes[1:], protocols[1:], strict=True):
+                check_matching_protocols(protocols[0], protocol, preset, run.label)
             medians = [warm_medians(records) for _, records in passes]
             for index in range(1, len(runs) - 1):
                 comparison = compare(preset, medians[0], medians[index], medians[-1], runs[index].label)
                 sections.append(format_comparison(comparison, arguments.gain_threshold, arguments.guard))
-            combined += [{**record, "ab_run": run.label} for run, records in passes for record in records]
-    summary = "\n\n".join(sections)
-    print(summary)
-    (arguments.output_dir / "benchmark-ab.txt").write_text(summary + "\n")
-    (arguments.output_dir / "benchmark-ab.jsonl").write_text("".join(json.dumps(record) + "\n" for record in combined))
+            summary_path.write_text("\n\n".join(sections) + "\n", encoding="utf-8")
+    print("\n\n".join(sections))
     return 0
 
 
