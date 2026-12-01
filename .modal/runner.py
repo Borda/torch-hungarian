@@ -12,13 +12,17 @@ ineligible, so a run on an unsupported GPU would report success while proving
 nothing about the Triton kernels. The gate refuses the run instead.
 
 Usage:
-    modal run .modal/test_runner.py
-    modal run .modal/test_runner.py --test-path tests/unittests/test_triton.py
-    modal run .modal/test_runner.py --test-path tests/integrations/
-    modal run .modal/test_runner.py --pytest-args "-v -k compiled"
-    MODAL_GPU=L4:2 modal run .modal/test_runner.py --min-devices 2
-    modal run .modal/test_runner.py --benchmark-preset rfdetr
-    modal run .modal/test_runner.py --benchmark-preset wide --benchmark-args "--process-rounds 5"
+    modal run .modal/runner.py
+    modal run .modal/runner.py --test-path tests/unittests/test_triton.py
+    modal run .modal/runner.py --test-path tests/integrations/
+    modal run .modal/runner.py --pytest-args "-v -k compiled"
+    MODAL_GPU=L4:2 modal run .modal/runner.py --min-devices 2
+    modal run .modal/runner.py --benchmark-preset rfdetr
+    modal run .modal/runner.py --benchmark-preset wide --benchmark-args "--process-rounds 5"
+    modal run .modal/runner.py --benchmark-preset ab --ab-reference <40-character commit>
+
+The ``ab`` preset compares the checked-out commit with the reference commit in one container, with a
+repeat of the reference for drift; see ``benchmarks/revision_ab.py``.
 
 The default ``tests/`` path runs both ``tests/unittests`` and
 ``tests/integrations``. The image installs the ``rfdetr`` dependency group, so
@@ -113,6 +117,15 @@ BENCHMARK_PRESETS = ("rfdetr", "wide", "readme")
 _PRESET_DEFAULT_ARGS: dict[str, tuple[str, ...]] = {
     "readme": ("--process-rounds", "5", "--warmup", "3", "--repetitions", "30"),
 }
+
+#: Benchmark mode that compares two revisions in one container instead of measuring one checkout.
+AB_PRESET = "ab"
+
+#: The comparison runs three passes of two presets in fresh processes, so it gets more time than one preset.
+AB_TIMEOUT_SECONDS = 4 * 3600
+
+#: Tuning the comparison accepts; the revisions and presets are fixed by the lane.
+_AB_ALLOWED_ARGUMENTS = {"--process-rounds", "--gain-threshold", "--guard", "--extra-candidates", "--presets"}
 
 _SEPARATOR = "=" * 80
 
@@ -293,7 +306,7 @@ def run_tests(test_path: str = "tests/", pytest_args: str = "-v", min_devices: i
 
     Examples:
         >>> # Invoked remotely by the local entrypoint:
-        >>> # modal run .modal/test_runner.py --test-path tests/
+        >>> # modal run .modal/runner.py --test-path tests/
     """
     os.chdir(REMOTE_PROJECT_DIR)
     _describe_environment()
@@ -329,7 +342,7 @@ def run_benchmark(preset: str, benchmark_args: str = "", git_revision: str = "")
         host was rejected.
 
     Examples:
-        >>> # modal run .modal/test_runner.py --benchmark-preset rfdetr
+        >>> # modal run .modal/runner.py --benchmark-preset rfdetr
     """
     os.chdir(REMOTE_PROJECT_DIR)
     _describe_environment()
@@ -347,9 +360,15 @@ def run_benchmark(preset: str, benchmark_args: str = "", git_revision: str = "")
     if any(arg.split("=", 1)[0] not in allowed for arg in extra_args if arg.startswith("--")):
         raise ValueError("benchmark arguments may only tune rounds, warmup, repetitions, timeout, and cold-cache state")
     output.unlink(missing_ok=True)
+    # A workload revision up to the release 0.1.0 keeps the script under tests/, so a dispatch of one still runs.
+    script = (
+        "benchmarks/benchmark.py"
+        if (Path(REMOTE_PROJECT_DIR) / "benchmarks/benchmark.py").is_file()
+        else "tests/benchmark.py"
+    )
     command = [
         sys.executable,
-        "tests/benchmark.py",
+        script,
         "--preset",
         preset,
         "--backends",
@@ -380,6 +399,96 @@ def run_benchmark(preset: str, benchmark_args: str = "", git_revision: str = "")
         "pytest_output": records,
         "summary": process.stdout,
     }
+
+
+@app.function(gpu=BENCHMARK_GPU, timeout=AB_TIMEOUT_SECONDS)
+def run_revision_ab(reference: str, candidate: str, benchmark_args: str = "") -> RunResult:
+    """Compare ``candidate`` with ``reference`` on one Modal GPU, in one container, with a drift repeat.
+
+    Both revisions are cloned and run one after another by ``benchmarks/revision_ab.py``, so the ratios are a
+    same-session comparison. It fails closed: a record that is not an exact, isolated measurement of its
+    revision stops the run.
+
+    Args:
+        reference: Full 40-character commit to compare against.
+        candidate: Full 40-character commit under test.
+        benchmark_args: Tuning for the comparison, limited to :data:`_AB_ALLOWED_ARGUMENTS`.
+
+    Returns:
+        The exit code, the success flag, every record as JSONL in ``pytest_output``, the ratio tables and
+        verdicts as ``summary``, and the gate failure reason when the host was rejected.
+
+    Examples:
+        >>> # modal run .modal/runner.py --benchmark-preset ab --ab-reference <commit>
+    """
+    os.chdir(REMOTE_PROJECT_DIR)
+    _describe_environment()
+
+    gate_failure = _gpu_gate_failure(1)
+    if gate_failure is not None:
+        print(f"{_SEPARATOR}\nGPU GATE FAILED: {gate_failure}\n{_SEPARATOR}")
+        record = json.dumps({"status": "gpu_ineligible", "details": [gate_failure]}) + "\n"
+        return {"returncode": 1, "success": False, "gate_failure": gate_failure, "pytest_output": record}
+
+    extra_args = shlex.split(benchmark_args)
+    if any(arg.split("=", 1)[0] not in _AB_ALLOWED_ARGUMENTS for arg in extra_args if arg.startswith("--")):
+        raise ValueError(f"comparison arguments may only be {', '.join(sorted(_AB_ALLOWED_ARGUMENTS))}")
+    output_dir = Path(REMOTE_PROJECT_DIR) / BENCHMARK_OUTPUT_DIR
+    output_dir.mkdir(parents=True, exist_ok=True)
+    for stale in ("benchmark-ab.jsonl", "benchmark-ab.txt"):
+        (output_dir / stale).unlink(missing_ok=True)
+    command = [
+        sys.executable,
+        "benchmarks/revision_ab.py",
+        f"--reference={reference}",
+        f"--candidate={candidate}",
+        f"--output-dir={output_dir}",
+        *extra_args,
+    ]
+    print(f"{_SEPARATOR}\nRUNNING: {' '.join(command)}\n{_SEPARATOR}")
+    process = subprocess.run(command, cwd=REMOTE_PROJECT_DIR, check=False, stdout=subprocess.PIPE, text=True)
+    print(process.stdout, end="")
+    records_path, summary_path = output_dir / "benchmark-ab.jsonl", output_dir / "benchmark-ab.txt"
+    records = records_path.read_text() if records_path.exists() else ""
+    summary = summary_path.read_text() if summary_path.exists() else process.stdout
+    print(f"{_SEPARATOR}\nEXIT CODE: {process.returncode}\n{_SEPARATOR}")
+    return {
+        "returncode": process.returncode,
+        # Fail closed, as for one preset: an empty record file means the run left no evidence.
+        "success": process.returncode == 0 and bool(records.strip()),
+        "pytest_output": records,
+        "summary": summary,
+    }
+
+
+def _dispatch_revision_ab(reference: str, benchmark_args: str) -> None:
+    """Run the revision comparison remotely and save its records and ratio tables next to the checkout.
+
+    Args:
+        reference: Full 40-character commit to compare the checked-out commit against.
+        benchmark_args: Tuning for the comparison, such as ``--process-rounds 3``.
+    """
+    candidate = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=False).stdout.strip()
+    if len(reference) != 40 or len(candidate) != 40:
+        sys.exit("the A/B needs --ab-reference as a full 40-character commit and a checkout whose HEAD is a commit")
+    print(
+        f"{_SEPARATOR}\nGPU REVISION A/B\n{_SEPARATOR}\nGPU: {BENCHMARK_GPU} | reference: {reference} | candidate: {candidate}"
+    )
+
+    result = run_revision_ab.remote(reference=reference, candidate=candidate, benchmark_args=benchmark_args)
+
+    output = BENCHMARK_OUTPUT_DIR / f"benchmark-{AB_PRESET}.jsonl"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(result.get("pytest_output") or "")
+    summary = output.with_suffix(".txt")
+    if result.get("gate_failure"):
+        summary.write_text(f"GPU gate failed: {result['gate_failure']}\n")
+    else:
+        summary.write_text(result.get("summary") or "The comparison printed no table; see the run log.\n")
+    print(f"Saved comparison records to: {output} and the tables to: {summary}")
+    if not result["success"]:
+        sys.exit(result.get("gate_failure") or result["returncode"] or "The comparison produced no records")
+    print("The comparison passed its provenance and parity checks; read the verdict lines in the tables.")
 
 
 def _dispatch_benchmark(preset: str, benchmark_args: str) -> None:
@@ -417,6 +526,7 @@ def main(
     min_devices: int = 1,
     benchmark_preset: str = "",
     benchmark_args: str = "",
+    ab_reference: str = "",
 ) -> None:
     """Dispatch the GPU run and mirror its log next to the local checkout.
 
@@ -425,13 +535,18 @@ def main(
         pytest_args: Extra pytest arguments.
         min_devices: How many eligible CUDA devices the run requires.
         benchmark_preset: Run this benchmark preset instead of pytest; one of
-            :data:`BENCHMARK_PRESETS`.
+            :data:`BENCHMARK_PRESETS`, or ``ab`` to compare revisions.
         benchmark_args: Extra benchmark arguments, used with ``benchmark_preset``.
+        ab_reference: Full commit the ``ab`` preset compares the checked-out commit against.
 
     Examples:
-        >>> # modal run .modal/test_runner.py --pytest-args "-v -k compiled"
-        >>> # modal run .modal/test_runner.py --benchmark-preset rfdetr
+        >>> # modal run .modal/runner.py --pytest-args "-v -k compiled"
+        >>> # modal run .modal/runner.py --benchmark-preset rfdetr
+        >>> # modal run .modal/runner.py --benchmark-preset ab --ab-reference <commit>
     """
+    if benchmark_preset == AB_PRESET:
+        _dispatch_revision_ab(ab_reference, benchmark_args)
+        return
     if benchmark_preset:
         _dispatch_benchmark(benchmark_preset, benchmark_args)
         return

@@ -1902,3 +1902,15 @@ def test_main_tracks_the_complete_case_matrix_with_one_progress_bar(
     assert cases[-1] == (0, "triton", "off", 4, 2, 3, "float64")
     assert options == {"desc": "Benchmark cases", "unit": "case"}
     assert {specification["worker_timeout_seconds"] for specification in worker_specifications} == {37.5}
+
+
+def test_revision_ab_workloads_match_the_benchmark_presets() -> None:
+    """The A/B tool defines the gated workloads itself, so a preset edited here must be edited there too."""
+    path = Path(__file__).parents[1] / "revision_ab.py"
+    spec = importlib.util.spec_from_file_location("torch_linear_assignment_revision_ab_pin", path)
+    assert spec is not None and spec.loader is not None
+    revision_ab = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = revision_ab
+    spec.loader.exec_module(revision_ab)
+    for preset, shapes in revision_ab.PRESET_SHAPES.items():
+        assert set(benchmark._PRESETS[preset]) == set(shapes), preset

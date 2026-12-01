@@ -19,13 +19,13 @@ T4 (`sm_75`) therefore fails the gate rather than passing with a fully skipped s
 python -m pip install --group modal
 export MODAL_TOKEN_ID=... MODAL_TOKEN_SECRET=...
 
-modal run .modal/test_runner.py
-modal run .modal/test_runner.py --test-path tests/unittests/test_triton.py --pytest-args "-v -k compiled"
-modal run .modal/test_runner.py --test-path tests/integrations/
-MODAL_GPU=A100 modal run .modal/test_runner.py
-MODAL_GPU=L4:2 modal run .modal/test_runner.py --min-devices 2
-MODAL_GPU_FALLBACKS= modal run .modal/test_runner.py   # L4 only, no fallback
-modal run .modal/test_runner.py --benchmark-preset rfdetr --benchmark-args "--process-rounds 1"
+modal run .modal/runner.py
+modal run .modal/runner.py --test-path tests/unittests/test_triton.py --pytest-args "-v -k compiled"
+modal run .modal/runner.py --test-path tests/integrations/
+MODAL_GPU=A100 modal run .modal/runner.py
+MODAL_GPU=L4:2 modal run .modal/runner.py --min-devices 2
+MODAL_GPU_FALLBACKS= modal run .modal/runner.py   # L4 only, no fallback
+modal run .modal/runner.py --benchmark-preset rfdetr --benchmark-args "--process-rounds 1"
 ```
 
 The container installs the project with the pinned `develop` and `rfdetr` dependency groups, so the GPU environment matches the hosted CPU snapshot except for the CUDA PyTorch wheel, and the image build fails unless the package is imported from the checkout. The default `tests/` path runs both `tests/unittests` and `tests/integrations`. The pytest log is mirrored to `test-outputs/pytest-output.log` next to the checkout; a `--benchmark-preset` run saves its records to `test-outputs/benchmark-<preset>.jsonl` and its printed table to `test-outputs/benchmark-<preset>.txt` instead.
@@ -48,9 +48,15 @@ The `run-gpu-benchmarks` label and manual preset `all` both run `rfdetr` and `wi
 
 For a kernel speedup claim, run the same workloads against both the baseline and candidate installed from their exact revisions on the same GPU and software stack. Use `make benchmark-rfdetr BENCHMARK_ARGS="--output baseline-rfdetr.jsonl"` for the matcher. For batch-208 large shapes, run `make benchmark BENCHMARK_ARGS="--batches 208 --dtypes float32 --backends scipy,public_cuda,triton --workers 300 --tasks 300,600 --output baseline-large-300.jsonl"` and, separately, `make benchmark BENCHMARK_ARGS="--batches 208 --dtypes float32 --backends scipy,public_cuda,triton --workers 512 --tasks 512 --output baseline-large-512.jsonl"`. Use different output paths for the candidate revision. Match the seed, warmup, repetitions and process rounds, and retain the JSONL with exact parity and input digests. Compare warm medians for the same backend, validation mode and shape across revisions. The displayed speedup column uses the current run's SciPy CPU time. Set a matcher regression tolerance before comparing the samples.
 
-In GitHub Actions, run `readme` by choosing it explicitly on `dispatch_gpu-benchmarks.yml` and setting `gpu` to the desired model, such as `H100`. You can also run it directly on Modal with `MODAL_GPU=H100 modal run .modal/test_runner.py --benchmark-preset readme`. Both paths and `make benchmark-readme` use the three batch-208 shapes (`300 x 100`, `300 x 300`, `300 x 600`) with five fresh-process rounds, three warmup calls and thirty repetitions by default.
+In GitHub Actions, run `readme` by choosing it explicitly on `dispatch_gpu-benchmarks.yml` and setting `gpu` to the desired model, such as `H100`. You can also run it directly on Modal with `MODAL_GPU=H100 modal run .modal/runner.py --benchmark-preset readme`. Both paths and `make benchmark-readme` use the three batch-208 shapes (`300 x 100`, `300 x 300`, `300 x 600`) with five fresh-process rounds, three warmup calls and thirty repetitions by default.
 
-Each fresh process starts with an empty Triton cache, so its first call includes kernel compilation. Add `--cold-cache populated` to the benchmark arguments (on dispatch, in `benchmark_args`) to measure the first call of a fresh process whose cache already holds the compiled kernels instead: for every Triton case a throwaway process compiles into the cache directory first, and the measured process then starts fresh and loads the kernels from disk. Compare runs on the same GPU and software stack with matching workloads, validation modes, and round settings. The difference estimates how cache state affects full first-call latency, including cache I/O and synchronized solver execution. The Modal runner accepts `--cold-cache` beside `--process-rounds`, `--warmup`, `--repetitions` and `--worker-timeout-seconds`.
+To compare two revisions on one GPU, choose `ab` on `dispatch_gpu-benchmarks.yml`, set `ref` to a pushed candidate, and set `reference` to a full commit SHA. A reference must contain the Python package under `src/` and a compatible benchmark CLI. For example, use `881e5c3d6caa1f18853c6b5dbbe89a41ff949199`, a post-release revision with the required interface. The actual `0.1.0` tag uses an older layout and CLI.
+
+Run the same preset locally with `modal run .modal/runner.py --benchmark-preset ab --ab-reference <commit> --benchmark-args="--gain-threshold 0.90 --guard 1.03"`. In the Actions `benchmark_args` field, enter `--gain-threshold 0.90 --guard 1.03` without surrounding quotes. The default comparison measures both revisions and repeats the reference for three fresh-process rounds per preset. It checks matching input digests and timing settings per shape. The RF-DETR gain is one minus the median ratio and must exceed the median absolute per-shape reference drift. The default median ratio limit is `0.90`. The worst matched `wide` ratio must be at most `1.03` and every shape must be covered to pass. Partial coverage is diagnostic. The run can take up to a few hours.
+
+The lane saves `benchmark-ab.jsonl` and `benchmark-ab.txt`. A performance verdict of `FAIL` preserves a successful run. Invalid measurements or failed subprocesses fail the run, and the JSONL retains any records already produced.
+
+Each fresh process starts with an empty Triton cache, so its first call includes kernel compilation. For single-revision presets, add `--cold-cache populated` to the benchmark arguments (on dispatch, in `benchmark_args`) to measure the first call of a fresh process whose cache already holds the compiled kernels instead: for every Triton case a throwaway process compiles into the cache directory first, and the measured process then starts fresh and loads the kernels from disk. Compare runs on the same GPU and software stack with matching workloads, validation modes, and round settings. The difference estimates how cache state affects full first-call latency, including cache I/O and synchronized solver execution. For these presets, the Modal runner accepts `--cold-cache` beside `--process-rounds`, `--warmup`, `--repetitions` and `--worker-timeout-seconds`.
 
 Publish these results separately from the historical README table. Use **Fresh-process cold median (empty cache)** and **Fresh-process first-call median (populated cache)** for the two first-call results, and **Warm median** for the warm result. The console and CI tables identify each measured Triton row in the **Triton cache** column. The historical `first, shared` rows (earlier marked `first*`) describe first calls within a shared benchmark process, not a fresh-process figure. For public API timings, use the `public_cuda/triton` lane with full validation. Cite the tested revision and source-bound JSONL records, including the GPU and SciPy host CPU model. Compare SciPy times across runs only when the host CPUs match. The historical table lacks CPU model metadata.
 

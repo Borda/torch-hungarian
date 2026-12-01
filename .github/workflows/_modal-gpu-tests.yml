@@ -148,11 +148,14 @@ jobs:
         # Only the multi-device tests need the extra GPUs; the one-device leg already ran the rest.
         PYTEST_ARGS: ${{ matrix.nb_devices > 1 && format('{0} -m multi_device', inputs.pytest_args) || inputs.pytest_args }}
         MIN_DEVICES: ${{ matrix.nb_devices }}
-      run: >-
-        modal run .modal/test_runner.py
-        --test-path "$TEST_PATH"
-        --pytest-args "$PYTEST_ARGS"
-        --min-devices "$MIN_DEVICES"
+      run: |
+        # A workload revision from before the runner was renamed still has the old file name.
+        runner=.modal/runner.py
+        [ -f "$runner" ] || runner=.modal/test_runner.py
+        modal run "$runner" \
+          --test-path "$TEST_PATH" \
+          --pytest-args "$PYTEST_ARGS" \
+          --min-devices "$MIN_DEVICES"
 
     - name: Upload the pytest log
       if: always()

@@ -60,7 +60,7 @@ check-rfdetr:
 	TLA_CHECKOUT="$(CURDIR)" "$$python_path" -c "import importlib.metadata as m, os; from pathlib import Path; import torch_linear_assignment as package, rfdetr.models.matcher, rfdetr.models._assignment; origin = Path(package.__file__).resolve(); checkout = Path(os.environ['TLA_CHECKOUT']).resolve(); expected = checkout / 'src/torch_linear_assignment/__init__.py'; assert origin == expected, f'torch_linear_assignment is not imported from the checkout: {origin}'; version = m.version('rfdetr'); assert version == '1.12.1', version; print(f'rfdetr {version} | torch_linear_assignment from {origin}')"
 
 test: install-dev
-	$(PYTHON) -m pytest tests/unittests/ -v
+	$(PYTHON) -m pytest tests/unittests/ benchmarks/_tests/ -v
 
 test-rfdetr: check-rfdetr
 	$(PYTHON) -m pytest tests/integrations/test_rfdetr.py tests/integrations/test_rfdetr_gpu.py -v
@@ -69,10 +69,10 @@ benchmark:
 	@set -e; \
 	benchmark_dir=$$(mktemp -d); \
 	trap 'rm -rf "$$benchmark_dir"' EXIT; \
-	cp tests/benchmark.py "$$benchmark_dir/benchmark.py"; \
+	cp benchmarks/benchmark.py "$$benchmark_dir/benchmark.py"; \
 	package_version=$$(cd "$$benchmark_dir" && $(PYTHON) -c "import importlib.metadata as m; installed = {d.metadata['Name']: d.version for d in m.distributions()}; print(installed.get('torch-hungarian') or installed.get('torch-linear-assignment') or '')"); \
 	if [ "$$package_version" = "0.0.6" ]; then expected_implementation=legacy_cuda; else expected_implementation=triton; fi; \
-	TLA_BENCHMARK_SOURCE_PATH="$(CURDIR)/tests/benchmark.py" \
+	TLA_BENCHMARK_SOURCE_PATH="$(CURDIR)/benchmarks/benchmark.py" \
 	TLA_BENCHMARK_GIT_REVISION="$$(git rev-parse HEAD)" \
 	env -u CUDA_LAUNCH_BLOCKING $(PYTHON) "$$benchmark_dir/benchmark.py" \
 		--expect-package-version "$$package_version" \
@@ -90,7 +90,7 @@ benchmark-rfdetr:
 benchmark-wide:
 	$(MAKE) benchmark BENCHMARK_ARGS="--preset wide --backends scipy,public_cuda,triton --dtypes float32 $(BENCHMARK_ARGS)"
 
-# Keep the rounds, warmup and repetitions in step with _PRESET_DEFAULT_ARGS in .modal/test_runner.py.
+# Keep the rounds, warmup and repetitions in step with _PRESET_DEFAULT_ARGS in .modal/runner.py.
 benchmark-readme:
 	$(MAKE) benchmark BENCHMARK_ARGS="--preset readme --backends scipy,public_cuda,triton --dtypes float32 --process-rounds 5 --warmup 3 --repetitions 30 $(BENCHMARK_ARGS)"
 

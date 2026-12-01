@@ -1,0 +1,434 @@
+"""Tests for the same-session revision comparison; none needs a GPU."""
+
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from types import ModuleType
+from unittest.mock import patch
+
+import pytest
+
+
+def _load_module(module_name: str = "torch_linear_assignment_revision_ab") -> ModuleType:
+    """Load the standalone comparison script by path; it is a CLI, not an importable test module."""
+    path = Path(__file__).parents[1] / "revision_ab.py"
+    spec = importlib.util.spec_from_file_location(module_name, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+ab = _load_module()
+
+REFERENCE = "a" * 40
+CANDIDATE = "b" * 40
+ROUNDS = 3
+
+
+def _record(
+    repo: Path, revision: str, shape: tuple[int, int, int], round_: int, median: float = 1.0, **changes
+) -> dict:
+    """Build one benchmark record that passes every provenance check unless ``changes`` break one."""
+    record = {
+        "record_type": "case",
+        "status": "measured",
+        "run_label": ab.RUN_LABEL,
+        "backend": ab.BACKEND,
+        "validation_mode": ab.VALIDATION,
+        "input_dtype": "float32",
+        "seed": 320,
+        "input_sha256": "d" * 64,
+        "measurement_scope": {
+            "kind": "device_resident_solver_latency",
+            "included": ["solver execution"],
+            "excluded": ["input generation"],
+        },
+        "timing": {"warm_ms": {"warmup": 3, "n": 10, "timer": "wall_clock_plus_cuda_sync"}},
+        "process_isolated": True,
+        "implementation": "triton",
+        "parity": {"exact": True},
+        "process_round": round_,
+        "shape": dict(zip(("batch", "workers", "tasks"), shape)),
+        "run_metadata": {
+            "source": {
+                "benchmark_git_revision": revision,
+                "benchmark_git_dirty": "clean",
+                "benchmark_path": str(repo / "benchmarks/benchmark.py"),
+                "assignment_module_origin": str(repo / "src/torch_linear_assignment/assignment.py"),
+            }
+        },
+        "process_statistics": {
+            "status": "measured",
+            "rounds": list(range(ROUNDS)),
+            "warm_median_ms": {"median": median},
+        },
+    }
+    record.update(changes)
+    return record
+
+
+def _write(path: Path, records: list[dict]) -> Path:
+    path.write_text("".join(json.dumps(record) + "\n" for record in records))
+    return path
+
+
+def _good_records(repo: Path, revision: str = REFERENCE) -> list[dict]:
+    return [_record(repo, revision, (52, 300, tasks), round_) for tasks in (1, 2) for round_ in range(ROUNDS)]
+
+
+def test_build_runs_repeats_the_reference_last() -> None:
+    """The repeat closes the session, so it shows the drift over the whole comparison."""
+    runs = ab.build_runs(REFERENCE, CANDIDATE)
+    assert [run.label for run in runs] == ["reference", "candidate", "reference repeat"]
+    assert [run.revision for run in runs] == [REFERENCE, CANDIDATE, REFERENCE]
+
+
+def test_build_runs_places_extra_candidates_between_the_candidate_and_the_repeat() -> None:
+    """Extra revisions share the session, each with its own label, and the repeat still closes it."""
+    extras = ("c" * 40, "d" * 40)
+    runs = ab.build_runs(REFERENCE, CANDIDATE, extras)
+    assert [run.label for run in runs] == [
+        "reference",
+        "candidate",
+        "candidate ccccccc",
+        "candidate ddddddd",
+        "reference repeat",
+    ]
+    assert [run.revision for run in runs] == [REFERENCE, CANDIDATE, *extras, REFERENCE]
+
+
+def test_parse_arguments_splits_and_checks_extra_candidates() -> None:
+    """Extra candidates must be full commits, like the main two."""
+    arguments = ab.parse_arguments(
+        [f"--reference={REFERENCE}", f"--candidate={CANDIDATE}", f"--extra-candidates={'c' * 40},{'d' * 40}"]
+    )
+    assert arguments.extra_candidates == ("c" * 40, "d" * 40)
+    with pytest.raises(SystemExit):
+        ab.parse_arguments([f"--reference={REFERENCE}", f"--candidate={CANDIDATE}", "--extra-candidates=abc"])
+
+
+def test_format_comparison_names_an_extra_candidate() -> None:
+    """The table of an extra candidate says which revision it is; the main candidate keeps the plain header."""
+    shapes = {(1, 300, 1): 1.0}
+    named = ab.compare("rfdetr", shapes, shapes, shapes, "candidate ccccccc")
+    assert "(candidate ccccccc)" in ab.format_comparison(named, 0.90, 1.03)
+    assert "(" not in ab.format_comparison(ab.compare("rfdetr", shapes, shapes, shapes), 0.90, 1.03).splitlines()[0]
+
+
+def test_validated_records_accepts_a_clean_complete_result(tmp_path: Path) -> None:
+    """Every shape has all rounds from the expected checkout."""
+    repo = tmp_path.resolve()
+    path = _write(tmp_path / "ok.jsonl", _good_records(repo))
+    assert len(ab.validated_records(path, REFERENCE, repo, ROUNDS)) == 6
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"status": "failed"},
+        {"run_label": "someone-else"},
+        {"backend": "triton"},
+        {"input_dtype": "float64"},
+        {"process_isolated": False},
+        {"implementation": "scipy"},
+        {"parity": {"exact": False}},
+        {"process_statistics": {"status": "measured", "rounds": [0, 1], "warm_median_ms": {"median": 1.0}}},
+        {"process_statistics": {"status": "measured", "rounds": [0, 1, 2], "warm_median_ms": {"median": float("nan")}}},
+    ],
+)
+def test_validated_records_rejects_a_record_that_is_not_a_clean_measurement(tmp_path: Path, change: dict) -> None:
+    """A failed, foreign, inexact or incomplete record must not pass for evidence."""
+    repo = tmp_path.resolve()
+    records = _good_records(repo)
+    records[0] = _record(repo, REFERENCE, (52, 300, 1), 0, **change)
+    path = _write(tmp_path / "bad.jsonl", records)
+    with pytest.raises(ValueError):
+        ab.validated_records(path, REFERENCE, repo, ROUNDS)
+
+
+def test_validated_records_rejects_other_revision_dirty_tree_and_foreign_import(tmp_path: Path) -> None:
+    """Records must come from the requested commit, a clean checkout, and the package of that checkout."""
+    repo = tmp_path.resolve()
+    good = _good_records(repo)
+    path = _write(tmp_path / "wrong-revision.jsonl", good)
+    with pytest.raises(ValueError, match="revision"):
+        ab.validated_records(path, CANDIDATE, repo, ROUNDS)
+
+    dirty = _good_records(repo)
+    dirty[0]["run_metadata"]["source"]["benchmark_git_dirty"] = "modified"
+    with pytest.raises(ValueError, match="clean checkout"):
+        ab.validated_records(_write(tmp_path / "dirty.jsonl", dirty), REFERENCE, repo, ROUNDS)
+
+    foreign = _good_records(repo)
+    foreign[0]["run_metadata"]["source"]["assignment_module_origin"] = "/usr/lib/site-packages/assignment.py"
+    with pytest.raises(ValueError, match="package origin"):
+        ab.validated_records(_write(tmp_path / "foreign.jsonl", foreign), REFERENCE, repo, ROUNDS)
+
+
+def test_validated_records_rejects_missing_duplicate_and_empty_results(tmp_path: Path) -> None:
+    """Every shape needs each round exactly once, and an empty file is no evidence."""
+    repo = tmp_path.resolve()
+    missing = _good_records(repo)[:-1]
+    with pytest.raises(ValueError, match="lacks a round"):
+        ab.validated_records(_write(tmp_path / "missing.jsonl", missing), REFERENCE, repo, ROUNDS)
+
+    duplicate = _good_records(repo) + [_record(repo, REFERENCE, (52, 300, 1), 0)]
+    with pytest.raises(ValueError, match="Duplicate"):
+        ab.validated_records(_write(tmp_path / "duplicate.jsonl", duplicate), REFERENCE, repo, ROUNDS)
+
+    with pytest.raises(ValueError, match="No records"):
+        ab.validated_records(_write(tmp_path / "empty.jsonl", []), REFERENCE, repo, ROUNDS)
+
+
+def test_compare_divides_by_the_reference_and_skips_unshared_shapes() -> None:
+    """Ratios are candidate over reference per shape; a shape one revision lacks is reported, not compared."""
+    reference = {(1, 300, 1): 2.0, (1, 300, 2): 4.0, (1, 300, 3): 1.0}
+    candidate = {(1, 300, 1): 1.0, (1, 300, 2): 4.0}
+    repeat = {(1, 300, 1): 2.2, (1, 300, 2): 4.0, (1, 300, 3): 1.0}
+    comparison = ab.compare("rfdetr", reference, candidate, repeat)
+    assert comparison.candidate == {(1, 300, 1): 0.5, (1, 300, 2): 1.0}
+    assert comparison.repeat == {(1, 300, 1): pytest.approx(1.1), (1, 300, 2): 1.0}
+    assert comparison.skipped == [(1, 300, 3)]
+    report = ab.format_comparison(comparison, 0.90, 1.03)
+    assert "Shapes measured by only one revision: 1 x 300 x 3" in report
+    assert "INCOMPLETE: rfdetr" in report
+
+
+def test_compare_rejects_disagreeing_passes() -> None:
+    """The reference and its repeat must measure the same shapes, and the revisions must share one."""
+    with pytest.raises(ValueError, match="different shapes"):
+        ab.compare("rfdetr", {(1, 1, 1): 1.0}, {(1, 1, 1): 1.0}, {(1, 1, 2): 1.0})
+    with pytest.raises(ValueError, match="No shape"):
+        ab.compare("rfdetr", {(1, 1, 1): 1.0}, {(1, 1, 2): 1.0}, {(1, 1, 1): 1.0})
+
+
+def _comparison(preset: str, candidate: float, repeat: float = 1.0) -> object:
+    """A comparison over the preset's complete workload, every shape at the same ratio."""
+    shapes = sorted(ab.PRESET_SHAPES[preset])
+    return ab.Comparison(preset, dict.fromkeys(shapes, candidate), dict.fromkeys(shapes, repeat), [])
+
+
+def test_preset_workloads_have_the_documented_size() -> None:
+    """The gated workloads are 18 RF-DETR shapes and 4 wide shapes."""
+    assert {name: len(shapes) for name, shapes in ab.PRESET_SHAPES.items()} == {"rfdetr": 18, "wide": 4}
+    assert tuple(ab.PRESET_SHAPES) == ab.PRESETS
+
+
+@pytest.mark.parametrize("preset", ["rfdetr", "wide"])
+def test_verdict_is_incomplete_when_every_pass_omits_the_same_shape(preset: str) -> None:
+    """Reference, candidate and repeat agreeing on a subset is still a subset: no passing verdict."""
+    shapes = sorted(ab.PRESET_SHAPES[preset])[:-1]
+    ratios = dict.fromkeys(shapes, 0.5)
+    comparison = ab.compare(preset, ratios, ratios, ratios)
+    assert comparison.skipped == []
+    assert ab.verdict(comparison, 0.90, 1.03).startswith("INCOMPLETE")
+    assert "missing from it" in ab.format_comparison(comparison, 0.90, 1.03)
+
+
+def test_verdict_is_incomplete_for_a_single_shape_and_for_shapes_outside_the_workload() -> None:
+    """One shape cannot pass, and neither can a full workload that also carries a foreign shape."""
+    one = {(52, 300, 1): 1.0}
+    assert ab.verdict(ab.compare("rfdetr", one, {(52, 300, 1): 0.5}, one), 0.90, 1.03).startswith("INCOMPLETE")
+    complete = _comparison("rfdetr", 0.5)
+    extra = ab.Comparison("rfdetr", {**complete.candidate, (1, 1, 1): 0.5}, complete.repeat, [])
+    assert ab.verdict(extra, 0.90, 1.03).startswith("INCOMPLETE")
+    assert ab.verdict(ab.Comparison("other", {(1, 1, 1): 0.5}, {(1, 1, 1): 1.0}, []), 0.90, 1.03).startswith(
+        "INCOMPLETE"
+    )
+
+
+def test_verdict_requires_a_gain_above_the_threshold_and_the_drift() -> None:
+    """A 12% gain passes; a 7% gain misses the threshold; a gain no larger than the drift is not a gain."""
+    assert ab.verdict(_comparison("rfdetr", 0.88), 0.90, 1.03).startswith("PASS")
+    assert ab.verdict(_comparison("rfdetr", 0.93), 0.90, 1.03).startswith("FAIL")
+    assert ab.verdict(_comparison("rfdetr", 0.88, repeat=1.15), 0.90, 1.03).startswith("FAIL")
+
+
+def test_verdict_for_the_guard_preset_looks_at_the_worst_shape() -> None:
+    """Nothing outside the gated preset may slow down by more than the guard."""
+    assert ab.verdict(_comparison("wide", 1.02), 0.90, 1.03).startswith("PASS")
+    complete = _comparison("wide", 0.9)
+    slowest = max(complete.candidate)
+    slow = ab.Comparison("wide", {**complete.candidate, slowest: 1.05}, complete.repeat, [])
+    assert ab.verdict(slow, 0.90, 1.03).startswith("FAIL")
+
+
+def test_format_comparison_lists_shapes_summary_and_verdict() -> None:
+    """The text a reader sees names every shape, the median, the worst ratio and the verdict."""
+    text = ab.format_comparison(_comparison("rfdetr", 0.88), 0.90, 1.03)
+    assert "52 x 300 x 2" in text and "624 x 300 x 30" in text
+    assert "median" in text and "worst" in text and "PASS: rfdetr" in text
+
+
+def test_parse_arguments_requires_full_commits() -> None:
+    """A short commit could name a different object later, so the command line refuses it."""
+    with pytest.raises(SystemExit):
+        ab.parse_arguments(["--reference=abc1234", f"--candidate={CANDIDATE}"])
+    arguments = ab.parse_arguments([f"--reference={REFERENCE}", f"--candidate={CANDIDATE}"])
+    assert arguments.process_rounds == 3 and arguments.presets == "rfdetr,wide"
+
+
+@pytest.mark.parametrize(
+    ("present", "expected"),
+    [
+        pytest.param(["benchmarks/benchmark.py"], "benchmarks/benchmark.py", id="current-layout"),
+        pytest.param(["tests/benchmark.py"], "tests/benchmark.py", id="historical-layout"),
+        pytest.param(["benchmarks/benchmark.py", "tests/benchmark.py"], "benchmarks/benchmark.py", id="newest-wins"),
+        pytest.param([], "benchmarks/benchmark.py", id="neither-defaults-to-current"),
+    ],
+)
+def test_benchmark_script_finds_the_layout_of_each_revision(tmp_path: Path, present: list[str], expected: str) -> None:
+    """The comparison locates the benchmark under either supported directory."""
+    for script in present:
+        (tmp_path / script).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / script).write_text("")
+    assert ab.benchmark_script(tmp_path) == expected
+
+
+def test_run_preset_runs_a_revision_that_keeps_its_script_under_tests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A reference from before the move to the benchmarks directory is run from its own location."""
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests/benchmark.py").write_text("")
+    calls = []
+    monkeypatch.setattr(ab.subprocess, "run", lambda command, **kwargs: calls.append((command, kwargs)))
+    ab.run_preset(tmp_path, ab.Run("reference", REFERENCE), "rfdetr", 3, tmp_path / "out.jsonl")
+    assert calls[1][0][1] == "tests/benchmark.py"
+
+
+def test_run_preset_checks_out_the_revision_and_runs_from_its_own_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The benchmark must import the checkout's package, and no environment may point it elsewhere."""
+    calls = []
+    monkeypatch.setenv("TLA_BENCHMARK_SOURCE_PATH", "/elsewhere")
+    monkeypatch.setenv("TLA_BENCHMARK_GIT_REVISION", "stale")
+    monkeypatch.setattr(ab.subprocess, "run", lambda command, **kwargs: calls.append((command, kwargs)))
+    ab.run_preset(tmp_path, ab.Run("candidate", CANDIDATE), "rfdetr", 3, tmp_path / "out.jsonl")
+    checkout, benchmark = calls
+    assert checkout[0][-3:] == ["-q", "--detach", CANDIDATE]
+    command, kwargs = benchmark
+    assert command[1:3] == ["benchmarks/benchmark.py", "--preset=rfdetr"]
+    assert f"--backends={ab.BACKEND}" in command
+    assert f"--validation-modes={ab.VALIDATION}" in command
+    assert f"--output={tmp_path / 'out.jsonl'}" in command
+    assert kwargs["cwd"] == tmp_path
+    assert kwargs["env"]["PYTHONPATH"].split(os.pathsep)[0] == str(tmp_path / "src")
+    assert "TLA_BENCHMARK_SOURCE_PATH" not in kwargs["env"] and "TLA_BENCHMARK_GIT_REVISION" not in kwargs["env"]
+
+
+@pytest.mark.parametrize(
+    ("change", "field"),
+    [
+        pytest.param({"input_sha256": "e" * 64}, "input_sha256", id="different-input"),
+        pytest.param(
+            {"timing": {"warm_ms": {"warmup": 4, "n": 10, "timer": "wall_clock_plus_cuda_sync"}}},
+            "warmup",
+            id="different-warmup",
+        ),
+    ],
+)
+def test_comparison_rejects_mismatched_measurement_protocol(tmp_path: Path, change: dict, field: str) -> None:
+    """Different inputs or timing settings cannot qualify for a comparison."""
+    shape = (52, 300, 1)
+    reference = ab.measurement_protocols([_record(tmp_path, REFERENCE, shape, 0)])
+    candidate = ab.measurement_protocols([_record(tmp_path, CANDIDATE, shape, 0, **change)])
+    ab.check_matching_protocols(reference, reference, "rfdetr", "repeat")
+    with pytest.raises(ValueError, match=field):
+        ab.check_matching_protocols(reference, candidate, "rfdetr", "candidate")
+
+
+def test_opposing_shape_drift_cannot_cancel() -> None:
+    """A direction change between shapes cannot erase evidence of drift."""
+    shapes = sorted(ab.PRESET_SHAPES["rfdetr"])
+    half = len(shapes) // 2
+    reference = dict.fromkeys(shapes, 1.0)
+    candidate = {shape: 0.70 if index < half else 1.0 for index, shape in enumerate(shapes)}
+    repeat = {shape: 0.70 if index < half else 1.30 for index, shape in enumerate(shapes)}
+    assert ab.verdict(ab.compare("rfdetr", reference, candidate, repeat), 0.90, 1.03).startswith("FAIL")
+
+
+@patch.object(ab.subprocess, "run", autospec=True)
+def test_failed_pass_archives_child_records_and_previous_pass(tmp_run, tmp_path: Path) -> None:
+    """Diagnostic records are available when the candidate subprocess exits nonzero."""
+    repo = tmp_path.resolve()
+    output_dir = repo / "passes"
+    output_dir.mkdir()
+    combined = repo / "combined.jsonl"
+    runs = ab.build_runs(REFERENCE, CANDIDATE)
+
+    def simulate_child(command, **kwargs):
+        """Return checkout success, then emit the child process's diagnostic or measured records."""
+        if command[0] == "git":
+            return subprocess.CompletedProcess(command, 0)
+        output = Path(next(arg.split("=", 1)[1] for arg in command if arg.startswith("--output=")))
+        if f"-0-{REFERENCE[:12]}" in output.name:
+            _write(output, _good_records(repo))
+            return subprocess.CompletedProcess(command, 0)
+        _write(output, [{"status": "identity_failed", "details": ["parity check failed"]}])
+        raise subprocess.CalledProcessError(1, command)
+
+    tmp_run.side_effect = simulate_child
+    with pytest.raises(subprocess.CalledProcessError) as raised:
+        ab.measure(repo, runs, "rfdetr", ROUNDS, output_dir, combined)
+    records = [json.loads(line) for line in combined.read_text().splitlines()]
+    assert raised.value.returncode == 1
+    assert len(records) == 8
+    assert records[0]["ab_revision"] == REFERENCE and records[0]["status"] == "measured"
+    assert records[-2]["ab_revision"] == CANDIDATE and records[-2]["status"] == "identity_failed"
+    assert records[-1]["status"] == "ab_pass_failed"
+
+
+@patch.object(ab.subprocess, "run", autospec=True)
+def test_incompatible_historical_layout_fails_before_measurement(checkout, tmp_path: Path) -> None:
+    """A revision without a src-layout package fails before launching its benchmark."""
+    script = tmp_path / "tests" / "benchmark.py"
+    script.parent.mkdir()
+    script.touch()
+    with pytest.raises(ValueError, match="incompatible benchmark.*src/torch_linear_assignment"):
+        ab.check_benchmark_compatibility(tmp_path, ab.Run("reference", REFERENCE), ["rfdetr"])
+    checkout.assert_called_once()
+
+
+def test_historical_measurement_scope_matches_validation_annotations(tmp_path: Path) -> None:
+    """New validation labels fit the historical full public-call timing boundary."""
+    shape = (52, 300, 1)
+    historical = _record(tmp_path, REFERENCE, shape, 0)
+    scope = historical["measurement_scope"]
+    annotated = {
+        **scope,
+        "included": [*scope["included"], "in-kernel validation", "checked-mode validation outside the kernel"],
+    }
+    earlier = ab.measurement_protocols([historical])
+    current = ab.measurement_protocols([_record(tmp_path, CANDIDATE, shape, 0, measurement_scope=annotated)])
+    different = ab.measurement_protocols(
+        [_record(tmp_path, CANDIDATE, shape, 0, measurement_scope={**annotated, "excluded": []})]
+    )
+    ab.check_matching_protocols(earlier, current, "rfdetr", "candidate")
+    with pytest.raises(ValueError, match="measurement_scope"):
+        ab.check_matching_protocols(earlier, different, "rfdetr", "candidate")
+
+
+@patch.object(ab.subprocess, "run", autospec=True)
+def test_historical_benchmark_rejects_unknown_preset_during_preflight(runner, tmp_path: Path) -> None:
+    """A historical CLI can support A/B options and lack a requested workload."""
+    script = tmp_path / "tests" / "benchmark.py"
+    source = tmp_path / "src" / "torch_linear_assignment" / "assignment.py"
+    script.parent.mkdir()
+    source.parent.mkdir(parents=True)
+    script.touch()
+    source.touch()
+    help_text = (
+        "--preset {rfdetr,wide} --backends --validation-modes --dtypes --process-rounds "
+        "--expect-implementation --label --output"
+    )
+    runner.side_effect = [subprocess.CompletedProcess([], 0), subprocess.CompletedProcess([], 0, stdout=help_text)]
+    with pytest.raises(ValueError, match="unsupported presets readme"):
+        ab.check_benchmark_compatibility(tmp_path, ab.Run("reference", REFERENCE), ["rfdetr", "readme"])
+    assert runner.call_args.args[0][-1] == "--help"

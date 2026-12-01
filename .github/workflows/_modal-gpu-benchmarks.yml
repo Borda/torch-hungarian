@@ -22,12 +22,17 @@ on:
         type: string
         default: "L4"
       preset:
-        description: "Benchmark preset to run: all (rfdetr and wide), rfdetr, wide or readme; readme never runs under all"
+        description: "Benchmark preset to run: all (rfdetr and wide), rfdetr, wide, readme or ab; readme and ab never run under all"
         required: false
         type: string
         default: "all"
+      reference:
+        description: "Full commit the ab preset compares the ref against; other presets ignore it"
+        required: false
+        type: string
+        default: ""
       benchmark_args:
-        description: "Extra benchmark arguments, such as --process-rounds 1, or --cold-cache populated to time a first call whose Triton kernels are already compiled on disk"
+        description: "Extra arguments for the selected preset. Use --process-rounds 1 for a short run. Only single-revision presets accept --cold-cache populated"
         required: false
         type: string
         default: ""
@@ -101,10 +106,16 @@ jobs:
         # command line, so workflow inputs cannot inject shell syntax.
         PRESET: ${{ matrix.preset }}
         BENCHMARK_ARGS: ${{ inputs.benchmark_args }}
-      run: >-
-        modal run .modal/test_runner.py
-        --benchmark-preset "$PRESET"
-        --benchmark-args="$BENCHMARK_ARGS"
+        AB_REFERENCE: ${{ inputs.reference }}
+      run: |
+        # A workload revision from before the runner was renamed still has the old file name.
+        runner=.modal/runner.py
+        [ -f "$runner" ] || runner=.modal/test_runner.py
+        args=(--benchmark-preset "$PRESET" --benchmark-args="$BENCHMARK_ARGS")
+        if [ "$PRESET" = ab ]; then
+          args+=(--ab-reference="$AB_REFERENCE")
+        fi
+        modal run "$runner" "${args[@]}"
 
     - name: Upload the benchmark results
       if: always()
