@@ -107,11 +107,14 @@ jobs:
         PRESET: ${{ matrix.preset }}
         BENCHMARK_ARGS: ${{ inputs.benchmark_args }}
         AB_REFERENCE: ${{ inputs.reference }}
-      run: >-
-        modal run .modal/test_runner.py
-        --benchmark-preset "$PRESET"
-        --benchmark-args="$BENCHMARK_ARGS"
-        --ab-reference="$AB_REFERENCE"
+      run: |
+        # A workload revision from before the runner was renamed still has the old file name.
+        runner=.modal/runner.py
+        [ -f "$runner" ] || runner=.modal/test_runner.py
+        modal run "$runner" \
+          --benchmark-preset "$PRESET" \
+          --benchmark-args="$BENCHMARK_ARGS" \
+          --ab-reference="$AB_REFERENCE"
 
     - name: Upload the benchmark results
       if: always()

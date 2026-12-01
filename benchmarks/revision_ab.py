@@ -12,7 +12,7 @@ Usage:
     python benchmarks/revision_ab.py --reference <sha> --candidate <sha>
     python benchmarks/revision_ab.py --reference <sha> --candidate <sha> --presets rfdetr --process-rounds 3
 
-The Modal lane runs this inside one container: ``modal run .modal/test_runner.py --benchmark-preset ab
+The Modal lane runs this inside one container: ``modal run .modal/runner.py --benchmark-preset ab
 --ab-reference <sha>``.
 """
 

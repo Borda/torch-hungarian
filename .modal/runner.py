@@ -12,14 +12,14 @@ ineligible, so a run on an unsupported GPU would report success while proving
 nothing about the Triton kernels. The gate refuses the run instead.
 
 Usage:
-    modal run .modal/test_runner.py
-    modal run .modal/test_runner.py --test-path tests/unittests/test_triton.py
-    modal run .modal/test_runner.py --test-path tests/integrations/
-    modal run .modal/test_runner.py --pytest-args "-v -k compiled"
-    MODAL_GPU=L4:2 modal run .modal/test_runner.py --min-devices 2
-    modal run .modal/test_runner.py --benchmark-preset rfdetr
-    modal run .modal/test_runner.py --benchmark-preset wide --benchmark-args "--process-rounds 5"
-    modal run .modal/test_runner.py --benchmark-preset ab --ab-reference <40-character commit>
+    modal run .modal/runner.py
+    modal run .modal/runner.py --test-path tests/unittests/test_triton.py
+    modal run .modal/runner.py --test-path tests/integrations/
+    modal run .modal/runner.py --pytest-args "-v -k compiled"
+    MODAL_GPU=L4:2 modal run .modal/runner.py --min-devices 2
+    modal run .modal/runner.py --benchmark-preset rfdetr
+    modal run .modal/runner.py --benchmark-preset wide --benchmark-args "--process-rounds 5"
+    modal run .modal/runner.py --benchmark-preset ab --ab-reference <40-character commit>
 
 The ``ab`` preset compares the checked-out commit with the reference commit in one container, with a
 repeat of the reference for drift; see ``benchmarks/revision_ab.py``.
@@ -306,7 +306,7 @@ def run_tests(test_path: str = "tests/", pytest_args: str = "-v", min_devices: i
 
     Examples:
         >>> # Invoked remotely by the local entrypoint:
-        >>> # modal run .modal/test_runner.py --test-path tests/
+        >>> # modal run .modal/runner.py --test-path tests/
     """
     os.chdir(REMOTE_PROJECT_DIR)
     _describe_environment()
@@ -342,7 +342,7 @@ def run_benchmark(preset: str, benchmark_args: str = "", git_revision: str = "")
         host was rejected.
 
     Examples:
-        >>> # modal run .modal/test_runner.py --benchmark-preset rfdetr
+        >>> # modal run .modal/runner.py --benchmark-preset rfdetr
     """
     os.chdir(REMOTE_PROJECT_DIR)
     _describe_environment()
@@ -419,7 +419,7 @@ def run_revision_ab(reference: str, candidate: str, benchmark_args: str = "") ->
         verdicts as ``summary``, and the gate failure reason when the host was rejected.
 
     Examples:
-        >>> # modal run .modal/test_runner.py --benchmark-preset ab --ab-reference <commit>
+        >>> # modal run .modal/runner.py --benchmark-preset ab --ab-reference <commit>
     """
     os.chdir(REMOTE_PROJECT_DIR)
     _describe_environment()
@@ -540,9 +540,9 @@ def main(
         ab_reference: Full commit the ``ab`` preset compares the checked-out commit against.
 
     Examples:
-        >>> # modal run .modal/test_runner.py --pytest-args "-v -k compiled"
-        >>> # modal run .modal/test_runner.py --benchmark-preset rfdetr
-        >>> # modal run .modal/test_runner.py --benchmark-preset ab --ab-reference <commit>
+        >>> # modal run .modal/runner.py --pytest-args "-v -k compiled"
+        >>> # modal run .modal/runner.py --benchmark-preset rfdetr
+        >>> # modal run .modal/runner.py --benchmark-preset ab --ab-reference <commit>
     """
     if benchmark_preset == AB_PRESET:
         _dispatch_revision_ab(ab_reference, benchmark_args)

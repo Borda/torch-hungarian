@@ -90,7 +90,7 @@ benchmark-rfdetr:
 benchmark-wide:
 	$(MAKE) benchmark BENCHMARK_ARGS="--preset wide --backends scipy,public_cuda,triton --dtypes float32 $(BENCHMARK_ARGS)"
 
-# Keep the rounds, warmup and repetitions in step with _PRESET_DEFAULT_ARGS in .modal/test_runner.py.
+# Keep the rounds, warmup and repetitions in step with _PRESET_DEFAULT_ARGS in .modal/runner.py.
 benchmark-readme:
 	$(MAKE) benchmark BENCHMARK_ARGS="--preset readme --backends scipy,public_cuda,triton --dtypes float32 --process-rounds 5 --warmup 3 --repetitions 30 $(BENCHMARK_ARGS)"
 
