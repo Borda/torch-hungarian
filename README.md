@@ -363,7 +363,7 @@ For direct benchmark-script options, the underlying command writes complete JSON
 
 ```bash
 make benchmark
-python tests/benchmark.py --backends scipy,public_cuda --output benchmark-results.jsonl
+python benchmarks/benchmark.py --backends scipy,public_cuda --output benchmark-results.jsonl
 ```
 
 The command exits nonzero if any invocation fails exact parity. The JSONL file retains replay diagnostics that the console table intentionally omits.
@@ -407,7 +407,7 @@ make test            # unit tests (tests/unittests), runs anywhere
 
 Linting runs through `pre-commit`, not through `make`. Dependency groups in `pyproject.toml` (`test`, `develop`, `rfdetr`, `modal`) are for development and stay out of the published metadata.
 
-**Repository layout.** `src/torch_linear_assignment/` holds the package; `tests/unittests/` the package's own tests; `tests/integrations/` the tests against downstream projects; `tests/benchmark.py` the benchmark harness; `examples/` the notebooks; `.modal/` the hosted GPU runner; `.github/workflows/` the CPU CI and the GPU workflows.
+**Repository layout.** `src/torch_linear_assignment/` holds the package; `tests/unittests/` the package's own tests; `tests/integrations/` the tests against downstream projects; `benchmarks/` the benchmark harness, the same-session revision comparison and their unit tests; `examples/` the notebooks; `.modal/` the hosted GPU runner; `.github/workflows/` the CPU CI and the GPU workflows.
 
 **Hosted GPU CI.** GitHub's runners have no GPU, so the compiled-kernel tests run on [Modal](https://modal.com) GPUs. Pushes to `main` and `develop` run the GPU tests, and maintainers can start more runs by label or by hand:
 
@@ -430,7 +430,7 @@ python -m pip install "torch-linear-assignment==0.0.6"
 
 The extension needs a compatible CUDA build environment and must include `sm_75`; the project does not promise a portable T4 wheel. Pinning it is also workload-dependent: in the recorded T4 comparison, SciPy was faster through batch 50, while legacy CUDA was materially faster for the tested batch-208 transpose and direct cases.
 
-This fork carries no CUDA sources, so the legacy kernel can only be measured from its published `0.0.x` distribution; the sources remain in the upstream project and in this repository's history. In a separate baseline environment, `make install-legacy` installs the exact PyPI `0.0.6` baseline and fails if the checkout shadows that installed distribution. `make benchmark` then runs a copy of `tests/benchmark.py` from outside the checkout, so the cross-version measurement targets the installed public CUDA backend rather than the working tree. Pair those results with the same shapes, dtypes, seed, GPU, and validation mode from the current Triton run.
+This fork carries no CUDA sources, so the legacy kernel can only be measured from its published `0.0.x` distribution; the sources remain in the upstream project and in this repository's history. In a separate baseline environment, `make install-legacy` installs the exact PyPI `0.0.6` baseline and fails if the checkout shadows that installed distribution. `make benchmark` then runs a copy of `benchmarks/benchmark.py` from outside the checkout, so the cross-version measurement targets the installed public CUDA backend rather than the working tree. Pair those results with the same shapes, dtypes, seed, GPU, and validation mode from the current Triton run.
 
 The following author-run batch-208 FP32 comparison uses the same `transpose / square / direct` ordering as the main table. Ratios above `1.0x` mean Triton is faster; values are rounded to one decimal, and `~` marks ratios derived from separately displayed legacy and current-package timings.
 

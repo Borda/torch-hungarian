@@ -47,7 +47,7 @@ def _record(
             "source": {
                 "benchmark_git_revision": revision,
                 "benchmark_git_dirty": "clean",
-                "benchmark_path": str(repo / "tests/benchmark.py"),
+                "benchmark_path": str(repo / "benchmarks/benchmark.py"),
                 "assignment_module_origin": str(repo / "src/torch_linear_assignment/assignment.py"),
             }
         },
@@ -227,6 +227,35 @@ def test_parse_arguments_requires_full_commits() -> None:
     assert arguments.process_rounds == 3 and arguments.presets == "rfdetr,wide"
 
 
+@pytest.mark.parametrize(
+    ("present", "expected"),
+    [
+        pytest.param(["benchmarks/benchmark.py"], "benchmarks/benchmark.py", id="current-layout"),
+        pytest.param(["tests/benchmark.py"], "tests/benchmark.py", id="release-0.1.0-layout"),
+        pytest.param(["benchmarks/benchmark.py", "tests/benchmark.py"], "benchmarks/benchmark.py", id="newest-wins"),
+        pytest.param([], "benchmarks/benchmark.py", id="neither-defaults-to-current"),
+    ],
+)
+def test_benchmark_script_finds_the_layout_of_each_revision(tmp_path: Path, present: list[str], expected: str) -> None:
+    """The comparison must run revisions that predate the benchmarks directory, such as the release 0.1.0."""
+    for script in present:
+        (tmp_path / script).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / script).write_text("")
+    assert ab.benchmark_script(tmp_path) == expected
+
+
+def test_run_preset_runs_a_revision_that_keeps_its_script_under_tests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A reference from before the move to the benchmarks directory is run from its own location."""
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests/benchmark.py").write_text("")
+    calls = []
+    monkeypatch.setattr(ab.subprocess, "run", lambda command, **kwargs: calls.append((command, kwargs)))
+    ab.run_preset(tmp_path, ab.Run("reference", REFERENCE), "rfdetr", 3, tmp_path / "out.jsonl")
+    assert calls[1][0][1] == "tests/benchmark.py"
+
+
 def test_run_preset_checks_out_the_revision_and_runs_from_its_own_source(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -239,7 +268,7 @@ def test_run_preset_checks_out_the_revision_and_runs_from_its_own_source(
     checkout, benchmark = calls
     assert checkout[0][-3:] == ["-q", "--detach", CANDIDATE]
     command, kwargs = benchmark
-    assert command[1:3] == ["tests/benchmark.py", "--preset=rfdetr"]
+    assert command[1:3] == ["benchmarks/benchmark.py", "--preset=rfdetr"]
     assert f"--backends={ab.BACKEND}" in command
     assert f"--validation-modes={ab.VALIDATION}" in command
     assert f"--output={tmp_path / 'out.jsonl'}" in command

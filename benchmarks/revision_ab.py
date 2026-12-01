@@ -9,8 +9,8 @@ The measured call is the public call with full validation, because it is what ev
 a code change. A ratio below 1.0 means the candidate is faster than the reference.
 
 Usage:
-    python tests/revision_ab.py --reference <sha> --candidate <sha>
-    python tests/revision_ab.py --reference <sha> --candidate <sha> --presets rfdetr --process-rounds 3
+    python benchmarks/revision_ab.py --reference <sha> --candidate <sha>
+    python benchmarks/revision_ab.py --reference <sha> --candidate <sha> --presets rfdetr --process-rounds 3
 
 The Modal lane runs this inside one container: ``modal run .modal/test_runner.py --benchmark-preset ab
 --ab-reference <sha>``.
@@ -45,7 +45,23 @@ VALIDATION = "full"
 #: Environment variables that would point the harness at another checkout or revision.
 _FOREIGN_ENVIRONMENT = ("TLA_BENCHMARK_SOURCE_PATH", "TLA_BENCHMARK_GIT_REVISION")
 
+#: Where a revision keeps its benchmark script, newest layout first. Revisions up to the release 0.1.0
+#: kept it under ``tests/``, and the comparison must still run them.
+_BENCHMARK_SCRIPTS = ("benchmarks/benchmark.py", "tests/benchmark.py")
+
 Shape = tuple[int, int, int]
+
+
+def benchmark_script(repo: Path) -> str:
+    """Return the path, relative to ``repo``, of the benchmark script that checkout carries.
+
+    Args:
+        repo: Checkout of one revision.
+
+    Returns:
+        The first of the known locations that exists, or the current one when none does.
+    """
+    return next((script for script in _BENCHMARK_SCRIPTS if (repo / script).is_file()), _BENCHMARK_SCRIPTS[0])
 
 
 class Run(NamedTuple):
@@ -79,7 +95,7 @@ def _check_record(record: object, revision: str, repo: Path, rounds: int, path: 
         "dtype": record["input_dtype"] == "float32",
         "isolation": record["process_isolated"] is True,
         "clean checkout": source["benchmark_git_dirty"] == "clean",
-        "benchmark path": Path(source["benchmark_path"]) == (repo / "tests/benchmark.py").resolve(),
+        "benchmark path": Path(source["benchmark_path"]) == (repo / benchmark_script(repo)).resolve(),
         "package origin": Path(source["assignment_module_origin"])
         == (repo / "src/torch_linear_assignment/assignment.py").resolve(),
         "implementation": record.get("implementation") == "triton",
@@ -96,7 +112,7 @@ def validated_records(path: Path, revision: str, repo: Path, rounds: int) -> lis
     """Read a benchmark result and refuse it unless every case has all rounds from the expected checkout.
 
     Args:
-        path: JSONL file written by ``tests/benchmark.py``.
+        path: JSONL file written by the checkout's benchmark script.
         revision: Full commit the records must be bound to.
         repo: Checkout the benchmark and the package must have been imported from.
         rounds: Number of fresh-process rounds every case must have.
@@ -216,7 +232,7 @@ def run_preset(repo: Path, run: Run, preset: str, rounds: int, output: Path) -> 
     environment["PYTHONPATH"] = os.pathsep.join(filter(None, [str(repo / "src"), environment.get("PYTHONPATH", "")]))
     command = [
         sys.executable,
-        "tests/benchmark.py",
+        benchmark_script(repo),
         f"--preset={preset}",
         f"--backends={BACKEND}",
         f"--validation-modes={VALIDATION}",

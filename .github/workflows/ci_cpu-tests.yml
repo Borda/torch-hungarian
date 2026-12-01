@@ -38,12 +38,12 @@ jobs:
         uv pip list --system
 
     - name: Test package
-      run: python -m pytest tests/unittests/
+      run: python -m pytest tests/unittests/ benchmarks/unittests/
 
     - name: Run CPU-only benchmark diagnostic
       id: benchmark
       run: >-
-        python tests/benchmark.py --allow-incomplete
+        python benchmarks/benchmark.py --allow-incomplete
         --output benchmark-results-python-${{ matrix.python-version }}.jsonl
 
     - name: Upload CPU-only benchmark diagnostic

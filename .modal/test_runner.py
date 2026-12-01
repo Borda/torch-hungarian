@@ -22,7 +22,7 @@ Usage:
     modal run .modal/test_runner.py --benchmark-preset ab --ab-reference <40-character commit>
 
 The ``ab`` preset compares the checked-out commit with the reference commit in one container, with a
-repeat of the reference for drift; see ``tests/revision_ab.py``.
+repeat of the reference for drift; see ``benchmarks/revision_ab.py``.
 
 The default ``tests/`` path runs both ``tests/unittests`` and
 ``tests/integrations``. The image installs the ``rfdetr`` dependency group, so
@@ -360,9 +360,15 @@ def run_benchmark(preset: str, benchmark_args: str = "", git_revision: str = "")
     if any(arg.split("=", 1)[0] not in allowed for arg in extra_args if arg.startswith("--")):
         raise ValueError("benchmark arguments may only tune rounds, warmup, repetitions, timeout, and cold-cache state")
     output.unlink(missing_ok=True)
+    # A workload revision up to the release 0.1.0 keeps the script under tests/, so a dispatch of one still runs.
+    script = (
+        "benchmarks/benchmark.py"
+        if (Path(REMOTE_PROJECT_DIR) / "benchmarks/benchmark.py").is_file()
+        else "tests/benchmark.py"
+    )
     command = [
         sys.executable,
-        "tests/benchmark.py",
+        script,
         "--preset",
         preset,
         "--backends",
@@ -399,7 +405,7 @@ def run_benchmark(preset: str, benchmark_args: str = "", git_revision: str = "")
 def run_revision_ab(reference: str, candidate: str, benchmark_args: str = "") -> RunResult:
     """Compare ``candidate`` with ``reference`` on one Modal GPU, in one container, with a drift repeat.
 
-    Both revisions are cloned and run one after another by ``tests/revision_ab.py``, so the ratios are a
+    Both revisions are cloned and run one after another by ``benchmarks/revision_ab.py``, so the ratios are a
     same-session comparison. It fails closed: a record that is not an exact, isolated measurement of its
     revision stops the run.
 
@@ -433,7 +439,7 @@ def run_revision_ab(reference: str, candidate: str, benchmark_args: str = "") ->
         (output_dir / stale).unlink(missing_ok=True)
     command = [
         sys.executable,
-        "tests/revision_ab.py",
+        "benchmarks/revision_ab.py",
         f"--reference={reference}",
         f"--candidate={candidate}",
         f"--output-dir={output_dir}",
