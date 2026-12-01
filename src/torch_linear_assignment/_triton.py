@@ -10,13 +10,13 @@ Scope:
     One Triton program solves one batch item. The program is intentionally
     correctness-first: outer augmenting-path steps remain sequential while each
     current set of candidate columns is processed as a masked lane vector.
-    Per-search state remains program-local. Runtime matrix dimensions allow shapes
-    in a column bucket to share a compiled variant for a fixed target, dtype,
-    pointer alignment and warp count. Each program uses row offsets only when every finite
-    subtraction is safe. Barriers order the workspace reads and writes between
-    warps, so large shapes launch with several warps while small shapes, including
-    the RF-DETR matcher's, keep one. Its ordering reproduces the legacy CUDA
-    and SciPy rectangular-LSAP algorithm.
+    Per-search state remains program-local. The row and column counts are compile-time
+    constants, so each distinct solver shape compiles once for a fixed target, dtype,
+    pointer alignment and warp count; the batch size is not a compile key. Each program
+    uses row offsets only when every finite subtraction is safe. Barriers order the
+    workspace reads and writes between warps, so large shapes launch with several warps
+    while small shapes, including the RF-DETR matcher's, keep one warp and run without
+    barriers. Its ordering reproduces the legacy CUDA and SciPy rectangular-LSAP algorithm.
 
 Usage:
     ``batch_linear_assignment(cuda_cost)`` accepts a three-dimensional CUDA
@@ -31,10 +31,11 @@ Outputs:
     numeric values or infeasible matrices.
 
 Failure:
-    NaN and negative infinity are rejected by one host reduction before launch.
-    A failed GPU program atomically sets a batch-wide flag. The checked
-    wrapper reads the flag once and raises if any problem is infeasible. Triton import, compilation, and GPU execution failures are not
-    swallowed because they do not mean the optional dependency is merely absent.
+    The kernel's row pre-pass sets bit 1 of one batch-wide flag when it sees NaN or negative
+    infinity, and a failed GPU program sets bit 0. The checked wrapper reads the flag once
+    after the launch and raises for an invalid entry first, then for an infeasible problem.
+    Triton import, compilation, and GPU execution failures are not swallowed because they do
+    not mean the optional dependency is merely absent.
 
 Used by:
     ``torch_linear_assignment.assignment.batch_linear_assignment_cuda``. The
@@ -52,8 +53,26 @@ ValidationMode = Literal["full", "off", "nonfinite_only", "infeasibility_flag_on
 _VALIDATION_MODES: frozenset[str] = frozenset({"full", "off", "nonfinite_only", "infeasibility_flag_only"})
 
 
-# Runtime matrix dimensions remove row and column counts as separate specialization keys.
-@triton.jit(do_not_specialize=["NUM_ROWS", "NUM_COLUMNS"])
+@triton.jit
+def _prepass_row(cost, rowmin, row, lane, column_mask, NUM_COLUMNS: tl.constexpr):
+    """Store one row's finite minimum and return whether subtracting it keeps every cost exact."""
+    row_costs = tl.load(cost + row * NUM_COLUMNS + lane, mask=column_mask, other=float("inf"))
+    row_minimum = tl.min(row_costs, axis=0)
+    # Padding and forbidden edges must not participate in the finite maximum.
+    row_maximum = tl.max(tl.where(row_costs < float("inf"), row_costs, -float("inf")), axis=0)
+    all_forbidden = row_minimum == float("inf")
+    exact_shift = (row_minimum > 0.0) & (row_maximum <= 2.0 * row_minimum)
+    tl.store(rowmin + row, tl.where(all_forbidden, 0.0, row_minimum))
+    # The same pass finds NaN and negative infinity, so the host needs no separate reduction.
+    # `x != x` is the NaN test: Triton's `tl.min` can ignore NaN, so the minimum alone would miss it.
+    nan_count = tl.sum((row_costs != row_costs).to(tl.int32), axis=0)  # noqa: PLR0124
+    invalid = (nan_count > 0) | (row_minimum == -float("inf"))
+    return all_forbidden | (row_minimum == 0.0) | exact_shift, invalid
+
+
+# Row and column counts are compile-time constants: loop bounds, masks and strides fold, which the
+# runtime-dimension kernel could not do. Each distinct solver shape compiles once.
+@triton.jit
 def _linear_assignment_kernel(
     cost,
     u,
@@ -64,12 +83,13 @@ def _linear_assignment_kernel(
     rowmin,
     pair_rows,
     pair_columns,
-    NUM_ROWS,
-    NUM_COLUMNS,
+    NUM_ROWS: tl.constexpr,
+    NUM_COLUMNS: tl.constexpr,
     BLOCK_N: tl.constexpr,
     IS_FP64: tl.constexpr,
     WRITE_PAIRS: tl.constexpr,
     TALL: tl.constexpr,
+    MULTI_WARP: tl.constexpr,
 ):
     """Solve one rectangular assignment problem in a single Triton program.
 
@@ -109,17 +129,24 @@ def _linear_assignment_kernel(
     # when positive finite costs are within a factor of two of their row minimum.
     # If any row is unsafe, keep the original search arithmetic for the whole matrix.
     can_reduce = True
-    for reduce_row in tl.range(0, NUM_ROWS, num_stages=1):
-        row_costs = tl.load(cost + reduce_row * NUM_COLUMNS + lane, mask=column_mask, other=float("inf"))
-        row_minimum = tl.min(row_costs, axis=0)
-        # Padding and forbidden edges must not participate in the finite maximum.
-        row_maximum = tl.max(tl.where(row_costs < float("inf"), row_costs, -float("inf")), axis=0)
-        all_forbidden = row_minimum == float("inf")
-        exact_shift = (row_minimum > 0.0) & (row_maximum <= 2.0 * row_minimum)
-        can_reduce = can_reduce & (all_forbidden | (row_minimum == 0.0) | exact_shift)
-        tl.store(rowmin + reduce_row, tl.where(all_forbidden, 0.0, row_minimum))
-    # The search below reads the minima written above.
-    tl.debug_barrier()
+    invalid = False
+    # A short pre-pass is unrolled so the compiler can overlap the independent row reductions.
+    if NUM_ROWS <= 64:
+        for reduce_row in tl.static_range(NUM_ROWS):
+            row_ok, row_invalid = _prepass_row(cost, rowmin, reduce_row, lane, column_mask, NUM_COLUMNS)
+            can_reduce = can_reduce & row_ok
+            invalid = invalid | row_invalid
+    else:
+        for reduce_row in tl.range(0, NUM_ROWS, num_stages=1):
+            row_ok, row_invalid = _prepass_row(cost, rowmin, reduce_row, lane, column_mask, NUM_COLUMNS)
+            can_reduce = can_reduce & row_ok
+            invalid = invalid | row_invalid
+    # Bit 1 of the shared flag marks a NaN or negative-infinite entry; the host reads it with bit 0.
+    tl.atomic_or(infeasible, 2, mask=invalid, sem="relaxed", scope="gpu")
+    # The search below reads the minima written above. A single warp runs in lockstep, so only
+    # launches with several warps need the barrier.
+    if MULTI_WARP:
+        tl.debug_barrier()
 
     failed = False
     for current_row in tl.range(0, NUM_ROWS, num_stages=1):
@@ -264,17 +291,20 @@ def _linear_assignment_kernel(
             safe_row = tl.where(augmenting, augmenting_row, 0)
             previous_column = tl.load(col4row + safe_row)
             # Every warp must read `col4row` before any warp overwrites it below.
-            tl.debug_barrier()
+            if MULTI_WARP:
+                tl.debug_barrier()
             tl.store(row4col + safe_column, augmenting_row, mask=augmenting)
             tl.store(col4row + safe_row, augmenting_column, mask=augmenting)
             augmenting = augmenting & (augmenting_row != current_row)
             augmenting_column = tl.where(augmenting, previous_column, augmenting_column)
             augmentation_steps += 1
             # The next step reads the assignments this step wrote, from other warps.
-            tl.debug_barrier()
+            if MULTI_WARP:
+                tl.debug_barrier()
 
         # The next row consumes the assignments and potentials written above.
-        tl.debug_barrier()
+        if MULTI_WARP:
+            tl.debug_barrier()
 
     # Failed programs may share this address. The host reads it after the kernel finishes.
     tl.atomic_or(infeasible, 1, mask=failed, sem="relaxed", scope="gpu")
@@ -300,18 +330,6 @@ def _validate_mode(validation: ValidationMode) -> None:
     """Reject an unsupported private validation configuration."""
     if validation not in _VALIDATION_MODES:
         raise ValueError(f"Unknown Triton validation mode: {validation!r}.")
-
-
-def _reject_invalid_numeric_entries(cost: torch.Tensor) -> None:
-    """Raise the SciPy-compatible error for NaN or negative-infinite costs."""
-    if not cost.is_floating_point() or cost.numel() == 0:
-        return
-    # One reduction instead of four elementwise passes: the minimum is NaN when any entry is NaN and
-    # -inf when any entry is -inf, and every other minimum is a valid cost. `not (x > -inf)` is true
-    # for both bad values and false for every finite or positive-infinite minimum.
-    lowest = cost.amin()
-    if not bool((lowest > -float("inf")).item()):
-        raise ValueError("matrix contains invalid numeric entries")
 
 
 def _solver_cost_dtype(cost: torch.Tensor) -> torch.Tensor:
@@ -414,10 +432,16 @@ def _solve(
         WRITE_PAIRS=pairs is not None,
         # Only the pair output reads `TALL`; passing it otherwise would compile a second binary for tall costs.
         TALL=tall and pairs is not None,
+        MULTI_WARP=num_warps > 1,
         num_warps=num_warps,
     )
-    if validation in {"full", "infeasibility_flag_only"} and bool(infeasible.item()):
-        raise ValueError("cost matrix is infeasible")
+    if validation != "off":
+        # One read serves both checks: bit 1 is an invalid entry, bit 0 an infeasible problem.
+        flags = int(infeasible.item())
+        if flags & 2 and validation in {"full", "nonfinite_only"}:
+            raise ValueError("matrix contains invalid numeric entries")
+        if flags & 1 and validation in {"full", "infeasibility_flag_only"}:
+            raise ValueError("cost matrix is infeasible")
     return col4row.view(batch_size, rows), row4col.view(batch_size, columns)
 
 
@@ -430,8 +454,7 @@ def _prepare(cost: torch.Tensor, validation: ValidationMode) -> torch.Tensor:
         raise ValueError("Triton linear assignment requires a CUDA tensor.")
     if cost.is_complex():
         raise TypeError("Complex costs are not supported.")
-    if validation in {"full", "nonfinite_only"}:
-        _reject_invalid_numeric_entries(cost)
+    # The kernel checks for NaN and negative infinity; `_solve` reads the result with the infeasibility flag.
     return _solver_cost_dtype(cost)
 
 

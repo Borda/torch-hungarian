@@ -188,9 +188,9 @@ def batch_linear_assignment_indices(
     Args:
       cost: Cost matrix with shape (B, W, T), where W is the number of workers
             and T is the number of tasks.
-      validate: On the Triton path, ``"full"`` checks floating-point input for NaN and ``-inf``
-            before launch and checks for infeasibility after a solve. Each check reads back to
-            the host. Integer inputs skip the first check, and empty inputs skip the solve.
+      validate: On the Triton path, ``"full"`` checks the input for NaN and ``-inf`` and the
+            solve for infeasibility. The kernel records both, and one read back to the host
+            reports them after the launch. Empty inputs skip the solve.
             ``"off"`` skips both checks and permits CUDA graph capture after warm-up when the
             input routes to Triton. Invalid numeric entries or infeasible costs then produce
             unspecified indices. SciPy-backed calls always validate, and CUDA calls routed

@@ -528,7 +528,7 @@ def test_batch_linear_assignment_compiled_preserves_finite_costs(
 def test_batch_linear_assignment_compiled_matches_scipy_on_random_shapes(
     triton_backend_device: tuple[object, torch.device], dtype: torch.dtype
 ) -> None:
-    """Prevent the runtime-dimension kernel from drifting on any batch, row or column count."""
+    """Prevent the compile-time-dimension kernel from drifting on any batch, row or column count."""
     backend, device = triton_backend_device
     generator = torch.Generator().manual_seed(40)
     for _ in range(40):
@@ -563,29 +563,34 @@ def test_batch_linear_assignment_compiled_matches_scipy_on_tied_costs_at_matcher
     ("shapes", "expected_binaries"),
     [
         pytest.param(
-            [(3, 300, 1), (5, 300, 2), (7, 300, 5), (11, 300, 9), (13, 300, 17), (17, 300, 30)],
+            [(3, 300, 5), (7, 300, 5), (13, 300, 5), (64, 300, 5)],
             1,
-            id="one-bucket",
+            id="batch-size-is-not-a-compile-key",
         ),
         pytest.param(
-            [(3, 40, 20), (5, 100, 50), (7, 200, 150), (9, 300, 300), (11, 60, 20), (13, 500, 400), (15, 129, 40)],
+            [(3, 300, 1), (5, 300, 2), (7, 300, 5), (9, 300, 30)],
             4,
-            id="mixed-buckets",
+            id="each-target-count-compiles-once",
         ),
         pytest.param(
-            [(3, 127, 300), (5, 300, 126), (7, 128, 300), (9, 300, 129)],
-            2,
-            id="same-bucket-different-warp-counts",
+            [(4, 300, 5), (4, 5, 300), (9, 300, 5)],
+            1,
+            id="tall-and-wide-orientations-share-a-solver-shape",
+        ),
+        pytest.param(
+            [(3, 40, 20), (5, 100, 50), (7, 200, 150), (9, 300, 300), (11, 60, 20), (13, 40, 20)],
+            5,
+            id="each-solver-shape-compiles-once",
         ),
     ],
 )
-def test_batch_linear_assignment_compiled_reuses_binaries_within_bucket_and_warp_count(
+def test_batch_linear_assignment_compiled_compiles_one_binary_per_solver_shape(
     triton_backend_device: tuple[object, torch.device],
     tmp_path: Path,
     shapes: list[tuple[int, int, int]],
     expected_binaries: int,
 ) -> None:
-    """Reuse cubins across runtime dimensions when the column bucket and warp count match."""
+    """Compile once per distinct row and column count, and never per batch size or call."""
     backend, device = triton_backend_device
     backend_path = Path(backend.__file__).resolve()
     program = (
@@ -612,6 +617,70 @@ def test_batch_linear_assignment_compiled_reuses_binaries_within_bucket_and_warp
     )
 
     assert len(list(tmp_path.rglob("*.cubin"))) == expected_binaries
+
+
+@pytest.mark.parametrize("tasks", [1, 5, 30])
+@pytest.mark.parametrize("tied", [False, True])
+def test_batch_linear_assignment_compiled_is_exact_over_many_seeds_on_one_warp(
+    triton_backend_device: tuple[object, torch.device], tasks: int, tied: bool
+) -> None:
+    """A one-warp launch runs without barriers, so repeat the matcher shapes over many seeds to catch a race."""
+    backend, device = triton_backend_device
+    for seed in range(25):
+        generator = torch.Generator().manual_seed(1000 * tasks + seed)
+        if tied:
+            cost = torch.randint(0, 3, (24, 300, tasks), generator=generator).float()
+        else:
+            cost = torch.rand((24, 300, tasks), generator=generator)
+        with torch.cuda.device(device):
+            actual = backend.batch_linear_assignment(cost.to(device)).cpu()
+        assert torch.equal(actual, _scipy_assignment(cost)), f"seed {seed}, tasks {tasks}, tied {tied}"
+
+
+@pytest.mark.parametrize("bad_value", [float("nan"), -float("inf")], ids=["nan", "negative-infinity"])
+@pytest.mark.parametrize(
+    ("shape", "position"),
+    [
+        pytest.param((3, 4, 5), (0, 0, 0), id="first-entry"),
+        pytest.param((3, 4, 5), (2, 3, 4), id="last-entry-of-last-item"),
+        pytest.param((5, 300, 30), (4, 299, 29), id="matcher-shape-last-entry"),
+        pytest.param((5, 40, 300), (3, 39, 150), id="wide-middle-column"),
+        pytest.param((4, 70, 90), (1, 69, 0), id="rows-above-the-unroll-limit"),
+    ],
+)
+def test_batch_linear_assignment_compiled_finds_invalid_entries_anywhere(
+    triton_backend_device: tuple[object, torch.device],
+    shape: tuple[int, int, int],
+    position: tuple[int, int, int],
+    bad_value: float,
+) -> None:
+    """Report NaN and negative infinity wherever they sit, in the modes that check them, and not when off."""
+    backend, device = triton_backend_device
+    cost = torch.rand(shape, generator=torch.Generator().manual_seed(7))
+    cost[position] = bad_value
+    cost = cost.to(device)
+
+    for validation in ("full", "nonfinite_only"):
+        with pytest.raises(ValueError, match="^matrix contains invalid numeric entries$"):
+            backend.batch_linear_assignment(cost, validation=validation)
+        with pytest.raises(ValueError, match="^matrix contains invalid numeric entries$"):
+            backend.batch_linear_assignment_indices(cost, validation=validation)
+    backend.batch_linear_assignment(cost, validation="off")
+
+
+def test_batch_linear_assignment_compiled_reports_invalid_entries_before_infeasibility(
+    triton_backend_device: tuple[object, torch.device],
+) -> None:
+    """Keep the error order of the separate checks: an invalid entry wins over an infeasible item."""
+    backend, device = triton_backend_device
+    cost = -torch.eye(3, device=device).repeat(4, 1, 1)
+    cost[1, 0, :] = torch.inf
+    cost[3, 2, 2] = float("nan")
+
+    with pytest.raises(ValueError, match="^matrix contains invalid numeric entries$"):
+        backend.batch_linear_assignment(cost)
+    with pytest.raises(ValueError, match="^cost matrix is infeasible$"):
+        backend.batch_linear_assignment(cost[:3])
 
 
 @pytest.mark.parametrize(
