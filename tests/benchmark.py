@@ -455,7 +455,7 @@ def _time_call(
 def _kernel_event_timing(
     cost: torch.Tensor, implementation: str, repetitions: int, expected: torch.Tensor
 ) -> dict[str, Any]:
-    """Time the bare Triton launch with CUDA events, without the public wrapper's host-side work.
+    """Time the Triton solve and in-kernel validation without host readback.
 
     The wrapper's dtype promotion and transpose run once, outside the event window, and the launch
     uses validation ``off`` so no host read sits inside it. Rows from SciPy or the legacy CUDA
@@ -497,8 +497,18 @@ def _kernel_event_timing(
         "quantile": "nearest_rank",
         "timer": "cuda_events",
         # The device idles until the host launches, so launch overhead lands inside the window.
-        "included": ["solver workspace allocation", "Triton launch host overhead", "kernel execution"],
-        "excluded": ["input validation", "dtype promotion", "transpose", "result conversion"],
+        "included": [
+            "solver workspace allocation",
+            "Triton launch host overhead",
+            "kernel execution",
+            "in-kernel validation",
+        ],
+        "excluded": [
+            "host validation readback and error reporting",
+            "dtype promotion",
+            "transpose",
+            "result conversion",
+        ],
     }
 
 
@@ -1037,7 +1047,7 @@ def _validation_group_key(record: dict[str, Any]) -> tuple[Any, ...] | None:
 
 
 def _attach_validation_overheads(records: list[dict[str, Any]]) -> None:
-    """Attach full four-mode validation overheads without mixing inputs or rounds."""
+    """Compare whole-mode warm latencies without mixing inputs or rounds."""
     groups: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
     for record in records:
         key = _validation_group_key(record)
@@ -1174,7 +1184,9 @@ def _case_record(
     base["implementation"] = implementation
     base["implementation_source"] = _implementation_metadata(implementation)
     if implementation == "triton":
-        base["measurement_scope"]["included"].append("solver validation")
+        included_work.append("in-kernel validation")
+        if validation != "off":
+            included_work.append("checked-mode validation outside the kernel")
 
     # Construct the oracle only after the first timed public solver call. This
     # preserves a symmetric first-call boundary while still rejecting its result.

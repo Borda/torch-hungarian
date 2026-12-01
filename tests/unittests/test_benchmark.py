@@ -661,6 +661,9 @@ def test_kernel_timing_keeps_input_preparation_outside_the_event_window(monkeypa
     assert timing["status"] == "measured"
     assert timing["median"] == 2.0
     assert timing["timer"] == "cuda_events"
+    assert "in-kernel validation" in timing["included"]
+    assert "host validation readback and error reporting" in timing["excluded"]
+    assert "input validation" not in timing["excluded"]
 
     backend._solve = lambda _cost, _validation: (torch.zeros_like(expected), torch.zeros_like(expected))  # type: ignore[attr-defined]
     failure = benchmark._kernel_event_timing(Cost(), "triton", repetitions=2, expected=expected)  # type: ignore[arg-type]

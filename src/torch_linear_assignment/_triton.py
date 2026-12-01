@@ -11,12 +11,11 @@ Scope:
     correctness-first: outer augmenting-path steps remain sequential while each
     current set of candidate columns is processed as a masked lane vector.
     Per-search state remains program-local. The row and column counts are compile-time
-    constants, so each distinct solver shape compiles once for a fixed target, dtype,
-    pointer alignment and warp count; the batch size is not a compile key. Each program
-    uses row offsets only when every finite subtraction is safe. Barriers order the
-    workspace reads and writes between warps, so large shapes launch with several warps
-    while small shapes, including the RF-DETR matcher's, keep one warp and run without
-    barriers. Its ordering reproduces the legacy CUDA and SciPy rectangular-LSAP algorithm.
+    constants. Kernel variants also depend on target, dtype, pointer alignment, warp count,
+    and output mode, including orientation for pair output. Batch size is not a compile key.
+    Each program uses row offsets only when every finite subtraction is safe. Barriers order
+    cross-lane workspace reads and writes for both one-warp and multi-warp launches. The
+    traversal order reproduces the legacy CUDA and SciPy rectangular-LSAP algorithm.
 
 Usage:
     ``batch_linear_assignment(cuda_cost)`` accepts a three-dimensional CUDA
@@ -70,8 +69,7 @@ def _prepass_row(cost, rowmin, row, lane, column_mask, NUM_COLUMNS: tl.constexpr
     return all_forbidden | (row_minimum == 0.0) | exact_shift, invalid
 
 
-# Row and column counts are compile-time constants: loop bounds, masks and strides fold, which the
-# runtime-dimension kernel could not do. Each distinct solver shape compiles once.
+# Compile-time row and column counts let the compiler fold loop bounds, masks, and strides.
 @triton.jit
 def _linear_assignment_kernel(
     cost,
@@ -89,7 +87,6 @@ def _linear_assignment_kernel(
     IS_FP64: tl.constexpr,
     WRITE_PAIRS: tl.constexpr,
     TALL: tl.constexpr,
-    MULTI_WARP: tl.constexpr,
 ):
     """Solve one rectangular assignment problem in a single Triton program.
 
@@ -143,10 +140,8 @@ def _linear_assignment_kernel(
             invalid = invalid | row_invalid
     # Bit 1 of the shared flag marks a NaN or negative-infinite entry; the host reads it with bit 0.
     tl.atomic_or(infeasible, 2, mask=invalid, sem="relaxed", scope="gpu")
-    # The search below reads the minima written above. A single warp runs in lockstep, so only
-    # launches with several warps need the barrier.
-    if MULTI_WARP:
-        tl.debug_barrier()
+    # Order workspace initialization and row minima before the search's cross-lane reads.
+    tl.debug_barrier()
 
     failed = False
     for current_row in tl.range(0, NUM_ROWS, num_stages=1):
@@ -290,21 +285,18 @@ def _linear_assignment_kernel(
             )
             safe_row = tl.where(augmenting, augmenting_row, 0)
             previous_column = tl.load(col4row + safe_row)
-            # Every warp must read `col4row` before any warp overwrites it below.
-            if MULTI_WARP:
-                tl.debug_barrier()
+            # Complete the old assignment read before overwriting it below.
+            tl.debug_barrier()
             tl.store(row4col + safe_column, augmenting_row, mask=augmenting)
             tl.store(col4row + safe_row, augmenting_column, mask=augmenting)
             augmenting = augmenting & (augmenting_row != current_row)
             augmenting_column = tl.where(augmenting, previous_column, augmenting_column)
             augmentation_steps += 1
-            # The next step reads the assignments this step wrote, from other warps.
-            if MULTI_WARP:
-                tl.debug_barrier()
-
-        # The next row consumes the assignments and potentials written above.
-        if MULTI_WARP:
+            # The next step can read assignments written by another lane in this step.
             tl.debug_barrier()
+
+        # The next row or pair output consumes assignments and potentials written above.
+        tl.debug_barrier()
 
     # Failed programs may share this address. The host reads it after the kernel finishes.
     tl.atomic_or(infeasible, 1, mask=failed, sem="relaxed", scope="gpu")
@@ -432,7 +424,6 @@ def _solve(
         WRITE_PAIRS=pairs is not None,
         # Only the pair output reads `TALL`; passing it otherwise would compile a second binary for tall costs.
         TALL=tall and pairs is not None,
-        MULTI_WARP=num_warps > 1,
         num_warps=num_warps,
     )
     if validation != "off":
