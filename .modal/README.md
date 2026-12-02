@@ -11,7 +11,7 @@ Every test in `tests/unittests/test_triton.py` and `tests/integrations/test_rfde
 - the `triton` package,
 - at least `--min-devices` devices with compute capability 8.0 or newer. CI sets it to the leg's device count.
 
-T4 (`sm_75`) therefore fails the gate rather than passing with a fully skipped suite. Use L4, A10, L40S, A100, or H100.
+A run in which pytest exits cleanly but no selected test passed also fails, with exit code 5 and a `NO TEST PASSED` line in the log. T4 (`sm_75`) therefore fails the gate rather than passing with a fully skipped suite. Use L4, A10, L40S, A100, or H100.
 
 ## Local use
 
@@ -24,11 +24,12 @@ modal run .modal/runner.py --test-path tests/unittests/test_triton.py --pytest-a
 modal run .modal/runner.py --test-path tests/integrations/
 MODAL_GPU=A100 modal run .modal/runner.py
 MODAL_GPU=L4:2 modal run .modal/runner.py --min-devices 2
+MODAL_IMAGE_BUILDER_VERSION=2025.06 modal run .modal/runner.py   # fresh workspace: pins the image builder
 MODAL_GPU_FALLBACKS= modal run .modal/runner.py   # L4 only, no fallback
 modal run .modal/runner.py --benchmark-preset rfdetr --benchmark-args "--process-rounds 1"
 ```
 
-The container installs the project with the pinned `develop` and `rfdetr` dependency groups, so the GPU environment matches the hosted CPU snapshot except for the CUDA PyTorch wheel, and the image build fails unless the package is imported from the checkout. The default `tests/` path runs both `tests/unittests` and `tests/integrations`. The pytest log is mirrored to `test-outputs/pytest-output.log` next to the checkout; a `--benchmark-preset` run saves its records to `test-outputs/benchmark-<preset>.jsonl` and its printed table to `test-outputs/benchmark-<preset>.txt` instead.
+The container installs the project with the pinned `develop` and `rfdetr` dependency groups, so the GPU environment matches the hosted CPU snapshot except for the CUDA PyTorch and torchvision wheels (the CPU job installs both from the CPU index), and the image build fails unless the package is imported from the checkout. Set `MODAL_IMAGE_BUILDER_VERSION=2025.06` on a fresh Modal workspace: it can default to builder 2023.12, whose Debian 11 base no longer serves its security packages, so `apt-get install git` fails with a 404. Hosted CI sets the same pin. The default `tests/` path runs both `tests/unittests` and `tests/integrations`. The pytest log is mirrored to `test-outputs/pytest-output.log` next to the checkout; a `--benchmark-preset` run saves its records to `test-outputs/benchmark-<preset>.jsonl` and its printed table to `test-outputs/benchmark-<preset>.txt` instead.
 
 ## CI use
 
@@ -54,7 +55,7 @@ To compare two revisions on one GPU, choose `ab` on `dispatch_gpu-benchmarks.yml
 
 Run the same preset locally with `modal run .modal/runner.py --benchmark-preset ab --ab-reference <commit> --benchmark-args="--gain-threshold 0.90 --guard 1.03"`. In the Actions `benchmark_args` field, enter `--gain-threshold 0.90 --guard 1.03` without surrounding quotes. The default comparison measures both revisions and repeats the reference for three fresh-process rounds per preset. It checks matching input digests and timing settings per shape. The RF-DETR gain is one minus the median ratio and must exceed the median absolute per-shape reference drift. The default median ratio limit is `0.90`. The worst matched `wide` ratio must be at most `1.03` and every shape must be covered to pass. Partial coverage is diagnostic. The run can take up to a few hours.
 
-The lane saves `benchmark-ab.jsonl` and `benchmark-ab.txt`. A performance verdict of `FAIL` preserves a successful run. Invalid measurements or failed subprocesses fail the run, and the JSONL retains any records already produced.
+The lane saves `benchmark-ab.jsonl` and `benchmark-ab.txt`. A performance verdict of `FAIL` preserves a successful run. An `INCOMPLETE` comparison (a preset without full shape coverage) writes both tables and then fails the run with exit code 3. Invalid measurements or failed subprocesses fail the run, and the JSONL retains any records already produced. A reference older than `ed522be` has a three-shape `wide` preset, so pass `--presets rfdetr` to compare it.
 
 Each fresh process starts with an empty Triton cache, so its first call includes kernel compilation. For single-revision presets, add `--cold-cache populated` to the benchmark arguments (on dispatch, in `benchmark_args`) to measure the first call of a fresh process whose cache already holds the compiled kernels instead: for every Triton case a throwaway process compiles into the cache directory first, and the measured process then starts fresh and loads the kernels from disk. Compare runs on the same GPU and software stack with matching workloads, validation modes, and round settings. The difference estimates how cache state affects full first-call latency, including cache I/O and synchronized solver execution. For these presets, the Modal runner accepts `--cold-cache` beside `--process-rounds`, `--warmup`, `--repetitions` and `--worker-timeout-seconds`.
 
@@ -64,4 +65,4 @@ Both label lanes trigger on `pull_request` and never on `pull_request_target`. G
 
 ## Cost
 
-The test lane asks for L4 and accepts A10 or L40S when L4 is unavailable. Modal's pricing page lists L4, A10 and L40S at $0.000222, $0.000306 and $0.000542 per second, about $0.80, $1.10 and $1.95 per hour. The benchmark lane defaults to L4 and requests only the selected GPU type, with no fallback, so each run measures the intended device. Modal's free tier covers $30 of compute per month. This suite runs in a few minutes, so an L4 run costs roughly $0.01 and the free tier absorbs far more runs than this project produces. Cold runs also pay a one-time image build. The image installs the dependency groups from `pyproject.toml` alone in its own layer, ahead of the source copy, so a source-only change reuses that layer and rebuilds only the checkout install, and a change to the dependency pins rebuilds all of it.
+The test lane asks for L4 and accepts A10 or L40S when L4 is unavailable. Modal's pricing page lists L4, A10 and L40S at $0.000222, $0.000306 and $0.000542 per second, about $0.80, $1.10 and $1.95 per hour. The benchmark lane defaults to L4 and requests only the selected GPU type, with no fallback, so each run measures the intended device. Modal's free tier covers $30 of compute per month. This suite runs in a few minutes, so an L4 run of a few minutes costs a few cents (at $0.000222 per second, $0.01 buys about 45 seconds) and the free tier absorbs far more runs than this project produces. Cold runs also pay a one-time image build. The image installs the dependency groups from `pyproject.toml` alone in its own layer, ahead of the source copy, so a source-only change reuses that layer and rebuilds only the checkout install, and a change to the dependency pins rebuilds all of it.

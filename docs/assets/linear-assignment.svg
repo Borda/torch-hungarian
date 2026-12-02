@@ -30,6 +30,11 @@
   .a4 { opacity: 0; animation: ka4 15.0s ease-in-out infinite; }
   @keyframes ka5 { 0%, 76.67% { opacity: 0 } 77.87%, 95% { opacity: 1 } 99%, 100% { opacity: 0 } }
   .a5 { opacity: 0; animation: ka5 15.0s ease-in-out infinite; }
+
+  @media (prefers-reduced-motion: reduce) {
+    * { animation: none !important; }
+    .a0, .a1, .a2, .a3, .a4, .a5 { opacity: 1; }
+  }
 </style>
 <rect class="bg" x="1" y="1" width="938" height="418" rx="14"/>
 <text class="title" x="30" y="44">Row-wise argmin</text>

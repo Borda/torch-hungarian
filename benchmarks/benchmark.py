@@ -4,7 +4,8 @@ The script saves lossless JSON Lines and prints a compact human-readable table.
 Each requested case runs in fresh processes so cold compilation, warm latency,
 and allocation boundaries remain auditable without merging devices. Missing
 GPU evidence, incomplete process rounds, and solver mismatches fail closed;
-``--allow-incomplete`` is an explicit diagnostic-only escape hatch.
+``--allow-incomplete`` is an explicit diagnostic-only escape hatch that never
+waives a solver mismatch.
 """
 
 import argparse
@@ -73,6 +74,13 @@ _PRESETS: dict[str, tuple[tuple[int, int, int], ...]] = {
 
 #: Lowest NVIDIA compute capability the package runs Triton on; below it the public call uses SciPy.
 _MINIMUM_TRITON_COMPUTE_CAPABILITY = (8, 0)
+
+#: Implementations that solve on the GPU, the only ones whose timing a CPU/GPU speedup can describe.
+_GPU_IMPLEMENTATIONS = frozenset({"triton", "legacy_cuda"})
+
+#: The public call's deliberate SciPy route for batches too small to win on the GPU. It is recorded only
+#: when Triton was usable for the input, so it is the package's own dispatch and never a fallback.
+_HOST_ROUTED_IMPLEMENTATION = "scipy_host_routed"
 
 
 def _csv_values(value: str) -> list[str]:
@@ -168,7 +176,7 @@ def _arguments() -> argparse.Namespace:
     parser.add_argument(
         "--allow-incomplete",
         action="store_true",
-        help="exit successfully with unavailable/OOM/skip rows for diagnostic runs only",
+        help="exit successfully with unavailable/OOM/skip rows for diagnostic runs only; parity failures still fail",
     )
     parser.add_argument(
         "--expect-package-version",
@@ -177,7 +185,8 @@ def _arguments() -> argparse.Namespace:
     parser.add_argument(
         "--expect-implementation",
         choices=("triton", "legacy_cuda", "scipy_fallback"),
-        help="fail unless every measured non-SciPy row executes this implementation",
+        help="fail unless every measured non-SciPy row executes this implementation; triton also accepts"
+        f" {_HOST_ROUTED_IMPLEMENTATION} rows, which the public call deliberately solves with SciPy",
     )
     parser.add_argument("--worker-case", help=argparse.SUPPRESS)
     parser.add_argument(
@@ -364,14 +373,23 @@ def _device_metadata(device: torch.device) -> dict[str, str]:
 
 
 def _backend_implementation(backend: str, cost: torch.Tensor) -> str:
-    """Name the public route for the measured cost after the call loads its backend."""
+    """Name the public route for the measured cost after the call loads its backend.
+
+    A cost the public call solves with SciPy is ``scipy_host_routed`` when Triton was usable for it, so
+    the package chose the host for a small batch, and ``scipy_fallback`` otherwise.
+    """
     if backend != "public_cuda":
         return backend
 
     if "torch_linear_assignment._triton" in sys.modules:
         # Older releases have no shape-dependent dispatch and are still benchmarked by this script.
-        uses_triton = getattr(sys.modules.get("torch_linear_assignment.assignment"), "_uses_triton", None)
+        assignment = sys.modules.get("torch_linear_assignment.assignment")
+        uses_triton = getattr(assignment, "_uses_triton", None)
         if uses_triton is not None and not uses_triton(cost):
+            # A release that cannot report Triton usability gets the fallback label, which fails closed.
+            triton_usable = getattr(assignment, "_cuda_uses_triton", None)
+            if triton_usable is not None and triton_usable(cost):
+                return _HOST_ROUTED_IMPLEMENTATION
             return "scipy_fallback"
         return "triton"
     if "torch_linear_assignment._backend" in sys.modules:
@@ -452,6 +470,11 @@ def _time_call(
     return elapsed_ms, result
 
 
+def _kernel_outputs_match(outputs: tuple[torch.Tensor, ...], *, tall: bool, expected: torch.Tensor) -> bool:
+    """Compare one kernel launch's caller-oriented assignment with the oracle, keeping no reference to it."""
+    return torch.equal(outputs[1 if tall else 0].to(torch.long).cpu(), expected)
+
+
 def _kernel_event_timing(
     cost: torch.Tensor, implementation: str, repetitions: int, expected: torch.Tensor
 ) -> dict[str, Any]:
@@ -468,14 +491,18 @@ def _kernel_event_timing(
     _, workers, tasks = cost.shape
     if cost.numel() == 0:
         return {"status": "unavailable", "reason": "empty problems launch no kernel"}
+    tall = tasks < workers
     solver_cost = cost if cost.dtype == torch.float64 else cost.to(torch.float32)
-    solver_cost = (solver_cost.transpose(1, 2) if tasks < workers else solver_cost).contiguous()
+    solver_cost = (solver_cost.transpose(1, 2) if tall else solver_cost).contiguous()
     samples = []
     with torch.cuda.device(cost.device):
         # One untimed launch so no lazy setup can land inside the first event window.
         outputs = solve(solver_cost, "off")
-        result = outputs[1 if tasks < workers else 0].to(torch.long)
-        if not torch.equal(result.cpu(), expected):
+        matched = _kernel_outputs_match(outputs, tall=tall, expected=expected)
+        # The outputs are views of the launch's whole workspace. Dropping them outside the event
+        # window lets the next launch allocate its own without holding two workspaces at once.
+        del outputs
+        if not matched:
             return {"status": "parity_failed", "result_call": "kernel_warmup"}
         for _ in range(repetitions):
             start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
@@ -484,8 +511,9 @@ def _kernel_event_timing(
             outputs = solve(solver_cost, "off")
             end.record()
             end.synchronize()
-            result = outputs[1 if tasks < workers else 0].to(torch.long)
-            if not torch.equal(result.cpu(), expected):
+            matched = _kernel_outputs_match(outputs, tall=tall, expected=expected)
+            del outputs
+            if not matched:
                 return {"status": "parity_failed", "result_call": f"kernel_timed:{len(samples)}"}
             samples.append(start.elapsed_time(end))
     return {
@@ -740,13 +768,20 @@ def _format_table(records: list[dict[str, Any]]) -> str:
                 f"{kernel['median']:.2f}" if "median" in kernel else "-",
                 f"{cold:.1f}" if cold is not None else "-",
                 cache_labels.get(cache_policy, "-"),
-                f"{speedup:.1f}x" if speedup is not None else "-",
+                _speedup_cell(speedup, withheld="speedup_withheld" in record),
                 "yes" if parity is True else "no" if parity is False else "-",
                 str(record.get("process_rounds", "-")),
             ]
         )
 
     return pd.DataFrame(rows, columns=headers).to_string(index=False, justify="left")
+
+
+def _speedup_cell(speedup: float | None, *, withheld: bool) -> str:
+    """Show a comparable speedup, ``withheld`` when the row has none it may claim, or ``-`` otherwise."""
+    if speedup is not None:
+        return f"{speedup:.1f}x"
+    return "withheld" if withheld else "-"
 
 
 def _backend_label(record: dict[str, Any]) -> str:
@@ -772,7 +807,9 @@ def _summarize_case_rounds(group: list[dict[str, Any]]) -> dict[str, Any]:
     """Collapse one case's fresh-process rounds into a single row of medians.
 
     Warm and kernel medians and cold time are medians across rounds, warm p95 is the worst
-    round's p95, and parity is exact only when every round was exact.
+    round's p95, and parity is exact only when every round was exact. The row keeps the input
+    digest only when every round recorded the same one, and ``rounds_complete`` holds only when
+    every round's process statistics were measured, so missing evidence never reads as complete.
     """
     timings = [record.get("timing", {}) for record in group]
     warm = {
@@ -789,6 +826,7 @@ def _summarize_case_rounds(group: list[dict[str, Any]]) -> dict[str, Any]:
     if kernel_median is not None:
         timing["kernel_ms"] = {"median": kernel_median}
     exact = [record.get("parity", {}).get("exact") for record in group]
+    digests = {record.get("input_sha256") for record in group}
     identity = (
         "run_label",
         "versions",
@@ -808,6 +846,8 @@ def _summarize_case_rounds(group: list[dict[str, Any]]) -> dict[str, Any]:
         "process_rounds": len(group),
         # The default matches `_case_key`, so a record without a round never adds a `None` id.
         "round_ids": [record.get("process_round", 0) for record in group],
+        "input_sha256": next(iter(digests)) if len(digests) == 1 else None,
+        "rounds_complete": all(record.get("process_statistics", {}).get("status") == "measured" for record in group),
     }
 
 
@@ -842,65 +882,127 @@ def _summarize_rounds(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
         groups[key].append(record)
 
     rows = [entry if isinstance(entry, dict) else _summarize_case_rounds(groups[entry]) for entry in order]
-
-    def _pair_key(row: dict[str, Any]) -> tuple[Any, ...]:
-        shape = row.get("shape") or {}
-        return (
-            row.get("run_label"),
-            shape.get("batch"),
-            shape.get("workers"),
-            shape.get("tasks"),
-            row.get("input_dtype"),
-            row.get("seed"),
-        )
-
-    scipy_warm = {
-        _pair_key(row): row["timing"]["warm_ms"].get("median")
-        for row in rows
-        if row.get("backend") == "scipy" and row.get("status") == "measured"
-    }
     for row in rows:
-        if row.get("backend") == "scipy" or row.get("status") != "measured":
-            continue
-        failed = [
-            record
-            for record in records
-            if record.get("status") != "measured"
-            and record.get("backend") == row.get("backend")
-            and _pair_key(record) == _pair_key(row)
-            and record.get("validation_mode") == row.get("validation_mode")
-        ]
-        if any(record.get("parity", {}).get("exact") is False for record in failed):
-            row["parity"]["exact"] = False
-        elif failed:
-            row["parity"]["exact"] = None
-        cpu_row = next(
-            (
-                item
-                for item in rows
-                if item.get("backend") == "scipy"
-                and item.get("status") == "measured"
-                and _pair_key(item) == _pair_key(row)
-            ),
-            None,
-        )
-        cpu_failed = any(
-            record.get("status") != "measured"
-            and record.get("backend") == "scipy"
-            and _pair_key(record) == _pair_key(row)
-            for record in records
-        )
-        if failed or cpu_failed or cpu_row is None or set(cpu_row["round_ids"]) != set(row["round_ids"]):
-            continue
-        cpu, gpu = scipy_warm.get(_pair_key(row)), row["timing"]["warm_ms"].get("median")
-        if cpu is not None and gpu:
-            row["speedup_vs_scipy_cpu"] = {"warm_median": cpu / gpu}
+        if row.get("status") == "measured":
+            _settle_summary_parity(row, records)
+    _attach_summary_speedups(rows, records)
     return rows
 
 
+def _summary_pair_key(row: dict[str, Any]) -> tuple[Any, ...]:
+    """Return the input identity that pairs a summary row with its SciPy row and its unmeasured rounds."""
+    shape = row.get("shape") or {}
+    return (
+        row.get("run_label"),
+        shape.get("batch"),
+        shape.get("workers"),
+        shape.get("tasks"),
+        row.get("input_dtype"),
+        row.get("seed"),
+    )
+
+
+def _unmeasured_rounds(
+    records: list[dict[str, Any]], row: dict[str, Any], *, backend: Any, validation_mode: Any | None
+) -> list[dict[str, Any]]:
+    """Return the records of rounds that ``backend`` left unmeasured for ``row``'s input.
+
+    ``validation_mode`` narrows the match to one lane. ``None`` matches any mode, which pairs the
+    SciPy lane with every Triton validation mode measured on the same input.
+    """
+    key = _summary_pair_key(row)
+    return [
+        record
+        for record in records
+        if record.get("status") != "measured"
+        and record.get("backend") == backend
+        and _summary_pair_key(record) == key
+        and (validation_mode is None or record.get("validation_mode") == validation_mode)
+    ]
+
+
+def _settle_summary_parity(row: dict[str, Any], records: list[dict[str, Any]]) -> None:
+    """Keep a row's exact-parity claim only when every required round of its lane completed and matched.
+
+    A failed round with a parity miss makes the row inexact. Any other unmeasured round, or round
+    statistics that are not complete, leaves the claim unknown, for SciPy rows as for GPU rows.
+    """
+    unmeasured = _unmeasured_rounds(
+        records, row, backend=row.get("backend"), validation_mode=row.get("validation_mode")
+    )
+    if any(record.get("parity", {}).get("exact") is False for record in unmeasured):
+        row["parity"]["exact"] = False
+    elif (unmeasured or not row["rounds_complete"]) and row["parity"]["exact"] is True:
+        row["parity"]["exact"] = None
+
+
+def _summary_speedup_exclusion(
+    row: dict[str, Any], cpu_row: dict[str, Any] | None, unmeasured: list[dict[str, Any]]
+) -> str | None:
+    """Explain why a summarized GPU row may not claim a speedup over its SciPy row, or return ``None``.
+
+    Both lanes must have completed every round on one input digest, and the GPU lane must have run a
+    GPU implementation.
+    """
+    if unmeasured:
+        statuses = ", ".join(sorted({str(record.get("status")) for record in unmeasured}))
+        return f"a process round did not complete ({statuses})"
+    if cpu_row is None:
+        return "no SciPy row was measured for this input"
+    exclusion = _speedup_exclusion(row, cpu_row)
+    if exclusion is not None:
+        return exclusion
+    if set(cpu_row["round_ids"]) != set(row["round_ids"]):
+        return "the GPU and SciPy rows cover different process rounds"
+    if not (row["rounds_complete"] and cpu_row["rounds_complete"]):
+        return "fresh-process rounds are incomplete"
+    return None
+
+
+def _attach_summary_speedups(rows: list[dict[str, Any]], records: list[dict[str, Any]]) -> None:
+    """Attach each GPU row's warm-median speedup over its SciPy row, or the reason it may claim none.
+
+    A row whose input no SciPy lane attempted gets neither, since there is nothing to compare.
+    """
+    scipy_rows: dict[tuple[Any, ...], dict[str, Any]] = {}
+    for row in rows:
+        if row.get("backend") == "scipy" and row.get("status") == "measured":
+            scipy_rows.setdefault(_summary_pair_key(row), row)
+    for row in rows:
+        if row.get("backend") == "scipy" or row.get("status") != "measured":
+            continue
+        cpu_row = scipy_rows.get(_summary_pair_key(row))
+        cpu_unmeasured = _unmeasured_rounds(records, row, backend="scipy", validation_mode=None)
+        if cpu_row is None and not cpu_unmeasured:
+            continue
+        own_unmeasured = _unmeasured_rounds(
+            records, row, backend=row.get("backend"), validation_mode=row.get("validation_mode")
+        )
+        exclusion = _summary_speedup_exclusion(row, cpu_row, [*own_unmeasured, *cpu_unmeasured])
+        if cpu_row is None or exclusion is not None:
+            row["speedup_withheld"] = exclusion
+            continue
+        cpu, gpu = cpu_row["timing"]["warm_ms"].get("median"), row["timing"]["warm_ms"].get("median")
+        if cpu is not None and gpu:
+            row["speedup_vs_scipy_cpu"] = {"warm_median": cpu / gpu}
+
+
+def _row_description(row: dict[str, Any]) -> str:
+    """Name one summary row by lane, validation mode, dtype and shape for notes printed under the table."""
+    shape = row.get("shape") or {}
+    return (
+        f"{_backend_label(row)} {row.get('validation_mode', '-')} {row.get('input_dtype', '-')}"
+        f" batch {shape.get('batch', '-')} {shape.get('workers', '-')} x {shape.get('tasks', '-')}"
+    )
+
+
 def _print_summary(records: list[dict[str, Any]], output: Path) -> None:
-    """Print one table row per case, its limitations, and the location of the complete JSONL evidence."""
-    print(_format_table(_summarize_rounds(records)))
+    """Print one table row per case, withheld speedups, limitations, and the complete JSONL location."""
+    rows = _summarize_rounds(records)
+    print(_format_table(rows))
+    withheld = [f"{_row_description(row)}: {row['speedup_withheld']}" for row in rows if "speedup_withheld" in row]
+    if withheld:
+        print("\nCPU/GPU speedup withheld:\n" + "\n".join(f"- {line}" for line in withheld))
     limitations = [detail for record in records for detail in record.get("details", [])]
     if limitations:
         print("\nLimitations:\n" + "\n".join(f"- {detail}" for detail in limitations))
@@ -1014,8 +1116,27 @@ def _attach_process_statistics(records: list[dict[str, Any]], required_rounds: i
                 record["acceptance_eligible"] = False
 
 
+def _speedup_exclusion(gpu: dict[str, Any], cpu: dict[str, Any]) -> str | None:
+    """Explain why a GPU row cannot be compared with its SciPy row, or return ``None`` when it can.
+
+    A speedup describes GPU work only when the GPU row ran a GPU implementation and both rows solved
+    the same input. A missing digest never counts as a match.
+    """
+    implementation = gpu.get("implementation")
+    if implementation not in _GPU_IMPLEMENTATIONS:
+        return f"{gpu.get('backend')} ran {implementation}, which is not a GPU implementation"
+    digest = gpu.get("input_sha256")
+    if digest is None or digest != cpu.get("input_sha256"):
+        return "the GPU and SciPy rows share no recorded input digest"
+    return None
+
+
 def _attach_cpu_speedups(records: list[dict[str, Any]]) -> None:
-    """Attach cold and warm CUDA speedups for measured records sharing a SciPy input."""
+    """Attach cold and warm CUDA speedups for measured records sharing a SciPy input.
+
+    A GPU record that ran SciPy, or that solved a different input, gets ``speedup_withheld`` with the
+    reason instead of a speedup.
+    """
     cpu_records = {
         key: record
         for record in records
@@ -1028,6 +1149,10 @@ def _attach_cpu_speedups(records: list[dict[str, Any]]) -> None:
             continue
         cpu_record = cpu_records.get(_case_key(record))
         if cpu_record is None:
+            continue
+        exclusion = _speedup_exclusion(record, cpu_record)
+        if exclusion is not None:
+            record["speedup_withheld"] = exclusion
             continue
         cpu_timing = cpu_record["timing"]
         cuda_timing = record["timing"]
@@ -1284,7 +1409,7 @@ def _case_record(
             "samples_required": cold_samples_required,
         },
         "parity": {"oracle": "scipy_promoted", "exact": True},
-        "acceptance_eligible": backend in {"public_cuda", "triton"} and implementation in {"triton", "legacy_cuda"},
+        "acceptance_eligible": backend in {"public_cuda", "triton"} and implementation in _GPU_IMPLEMENTATIONS,
         "exclusions": [
             "GPU driver and hardware state are observed but not reset between case processes",
             "logical workspace accounting is unavailable",
@@ -1444,7 +1569,11 @@ def _isolated_case_record(specification: dict[str, Any]) -> dict[str, Any]:
 
 
 def _identity_failures(records: list[dict[str, Any]], arguments: argparse.Namespace) -> list[str]:
-    """Return explicit package or backend identity expectation failures."""
+    """Return explicit package or backend identity expectation failures.
+
+    A Triton expectation covers the rows the public call sends to the GPU. Rows it deliberately solves
+    on the host, recorded as ``scipy_host_routed``, satisfy it, including a run made only of them.
+    """
     failures = []
     expected_package = getattr(arguments, "expect_package_version", None)
     if expected_package:
@@ -1456,21 +1585,39 @@ def _identity_failures(records: list[dict[str, Any]], arguments: argparse.Namesp
             failures.append(f"expected package {expected_package}, observed {observed}")
     expected_implementation = getattr(arguments, "expect_implementation", None)
     if expected_implementation:
+        measured = [
+            record for record in records if record.get("backend") != "scipy" and record.get("status") == "measured"
+        ]
+        host_route_allowed = expected_implementation == "triton"
         observed = sorted(
             {
                 record.get("implementation")
-                for record in records
-                if record.get("backend") != "scipy" and record.get("status") == "measured"
+                for record in measured
+                if not (host_route_allowed and record.get("implementation") == _HOST_ROUTED_IMPLEMENTATION)
             },
             key=str,
         )
-        if observed != [expected_implementation]:
+        only_host_routed = host_route_allowed and bool(measured) and not observed
+        if observed != [expected_implementation] and not only_host_routed:
             failures.append(f"expected implementation {expected_implementation}, observed {observed}")
     return failures
 
 
+def _parity_failed(record: dict[str, Any]) -> bool:
+    """Return whether a case recorded a solver result that differs from the SciPy oracle.
+
+    A priming worker's mismatch arrives as ``worker_failed`` that carries the priming parity, so the
+    parity field decides as well as the status.
+    """
+    return record.get("status") == "parity_failed" or record.get("parity", {}).get("exact") is False
+
+
 def _case_is_complete(record: dict[str, Any]) -> bool:
-    """Return whether a requested case produced publishable measurement evidence."""
+    """Return whether a requested case produced publishable measurement evidence.
+
+    The public call's deliberate host route for a small batch is complete evidence of that call,
+    though it is never GPU acceptance evidence; the SciPy fallback is not complete.
+    """
     if record.get("status") != "measured":
         return False
     validation_overhead = record.get("validation_overhead")
@@ -1482,7 +1629,11 @@ def _case_is_complete(record: dict[str, Any]) -> bool:
     cold_compilation = record.get("cold_compilation")
     if cold_compilation is not None and cold_compilation.get("status") != "measured":
         return False
-    return record.get("backend") == "scipy" or record.get("acceptance_eligible") is True
+    return (
+        record.get("backend") == "scipy"
+        or record.get("implementation") == _HOST_ROUTED_IMPLEMENTATION
+        or record.get("acceptance_eligible") is True
+    )
 
 
 def _triton_ineligibility(arguments: argparse.Namespace) -> str | None:
@@ -1600,6 +1751,7 @@ def main() -> None:
     _attach_process_statistics(records, arguments.process_rounds)
     case_records = list(records)
     incomplete = any(not _case_is_complete(record) for record in case_records)
+    parity_failures = sum(_parity_failed(record) for record in case_records)
     if arguments.allow_incomplete:
         for record in case_records:
             record["acceptance_eligible"] = False
@@ -1616,7 +1768,14 @@ def main() -> None:
     for record in records:
         _emit(record, output)
     _print_summary(records, output)
-    if identity_failures or (incomplete and not getattr(arguments, "allow_incomplete", False)):
+    if parity_failures:
+        # A wrong assignment is a correctness failure, never missing evidence, so no option waives it.
+        print(
+            f"Exact parity failed in {parity_failures} case(s); --allow-incomplete does not waive parity failures.",
+            file=sys.stderr,
+            flush=True,
+        )
+    if parity_failures or identity_failures or (incomplete and not getattr(arguments, "allow_incomplete", False)):
         raise SystemExit(1)
 
 

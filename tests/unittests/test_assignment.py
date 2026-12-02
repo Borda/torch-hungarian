@@ -1,4 +1,5 @@
 import hashlib
+import importlib
 import subprocess
 import sys
 import textwrap
@@ -11,6 +12,7 @@ import torch
 from scipy.optimize import linear_sum_assignment
 
 import torch_linear_assignment.assignment as assignment_module
+from tests._triton_eligibility import compiled_device_params, record_solves
 from torch_linear_assignment import batch_linear_assignment, batch_linear_assignment_indices
 
 
@@ -298,23 +300,32 @@ def test_batch_linear_assignment_cuda_fallback_uses_promoted_scipy_once(monkeypa
         assert torch.equal(cpu_cost.grad, torch.ones_like(cpu_cost))
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
+@pytest.mark.parametrize("device", compiled_device_params())
 @pytest.mark.parametrize(
-    ("shape", "seed"),
+    ("shape", "seed", "kernel_launches", "host_solves"),
     [
-        pytest.param((16, 20, 40), 32, id="batched-direct"),
-        pytest.param((1, 30, 10), 33, id="transpose"),
-        pytest.param((1, 20, 40), 34, id="single-direct"),
-        pytest.param((0, 5, 5), 35, id="empty-batch"),
+        pytest.param((16, 20, 40), 32, 1, 0, id="batched-direct"),
+        pytest.param((16, 30, 10), 36, 1, 0, id="batched-transpose"),
+        # The routing rule solves one problem with SciPy, so these two pin that route, not the kernel.
+        pytest.param((1, 30, 10), 33, 0, 1, id="single-transpose-routes-to-scipy"),
+        pytest.param((1, 20, 40), 34, 0, 1, id="single-direct-routes-to-scipy"),
+        pytest.param((0, 5, 5), 35, 0, 0, id="empty-batch-needs-no-solve"),
     ],
 )
-def test_batch_linear_assignment_cuda_integer_parity_is_reproducible(shape, seed):
-    """Pin CUDA integer parity to replayable matrices with objective diagnostics."""
+def test_batch_linear_assignment_cuda_integer_parity_is_reproducible(
+    monkeypatch, device, shape, seed, kernel_launches, host_solves
+):
+    """Pin CUDA integer parity to replayable matrices, with the solver that produced the CUDA answer."""
     generator = torch.Generator().manual_seed(seed)
     cost = torch.randint(-10, 10, shape, generator=generator)
     expected = batch_linear_assignment(cost)
-    actual = batch_linear_assignment(cost.cuda()).cpu()
+    # Log only the CUDA call, so the host oracle above is not counted as a host-routed solve.
+    launches = record_solves(monkeypatch, importlib.import_module("torch_linear_assignment._triton"), "_solve")
+    host_calls = record_solves(monkeypatch, assignment_module, "_solve_on_host")
+    actual = batch_linear_assignment(cost.to(device)).cpu()
 
+    assert len(launches) == kernel_launches
+    assert len(host_calls) == host_solves
     assert expected.shape == actual.shape
     assert expected.dtype == actual.dtype
     if torch.equal(actual, expected):
@@ -353,6 +364,11 @@ class _DeviceProxy(torch.Tensor):
     def device(self) -> torch.device:
         """Report the device the tensor stands in for."""
         return self.reported_device
+
+    @property
+    def is_cuda(self) -> bool:
+        """Report whether the stand-in device is a CUDA device."""
+        return self.reported_device.type == "cuda"
 
     def cpu(self, *args, **kwargs) -> torch.Tensor:
         """Return the plain host tensor, as a copy off a real accelerator would."""
@@ -522,6 +538,69 @@ def test_empty_indices_use_the_input_device(default_device):
     assert rows.dtype == cols.dtype == torch.long
 
 
+def _forbid_host_solve(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fail as soon as the per-problem host loop or SciPy runs, before either can allocate anything."""
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("a cost without pairs reached the host solver")
+
+    monkeypatch.setattr(assignment_module, "batch_linear_assignment_cpu", forbidden)
+    monkeypatch.setattr(assignment_module, "linear_sum_assignment", forbidden)
+
+
+_EMPTY_COST_DEVICES = [
+    "cpu",
+    pytest.param("meta", id="non-cuda-device"),
+    pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")),
+]
+
+
+@pytest.mark.parametrize("device", _EMPTY_COST_DEVICES)
+@pytest.mark.parametrize(
+    "shape",
+    [
+        # A (B, W) int64 assignment this large overflows torch's storage size, so building one fails loudly.
+        pytest.param((2**31, 2**31, 0), id="no-tasks-beyond-addressable-memory"),
+        pytest.param((1, 2**20, 0), id="single-problem-no-tasks"),
+        pytest.param((2**40, 0, 7), id="no-workers-huge-batch"),
+        pytest.param((0, 2**31, 2**31), id="no-batch"),
+    ],
+)
+def test_batch_linear_assignment_indices_return_empty_pairs_without_a_host_solve(monkeypatch, device, shape):
+    """Return (B, 0) pairs on the input's device without SciPy calls or a (B, W) intermediate assignment."""
+    _forbid_host_solve(monkeypatch)
+    cost = torch.empty(shape, device=device)
+
+    rows, cols = batch_linear_assignment_indices(cost)
+
+    assert rows.shape == cols.shape == (shape[0], min(shape[1:]))
+    assert rows.dtype == cols.dtype == torch.long
+    assert rows.device == cols.device == cost.device
+
+
+@pytest.mark.parametrize("device", _EMPTY_COST_DEVICES)
+@pytest.mark.parametrize(
+    "shape",
+    [
+        pytest.param((4096, 64, 0), id="no-tasks"),
+        pytest.param((2**40, 0, 7), id="no-workers-huge-batch"),
+        pytest.param((0, 2**31, 2**31), id="no-batch"),
+    ],
+)
+def test_batch_linear_assignment_leaves_every_worker_unassigned_without_a_host_solve(monkeypatch, device, shape):
+    """Return the all-unassigned (B, W) result on the input's device without one SciPy call per problem."""
+    _forbid_host_solve(monkeypatch)
+    cost = torch.empty(shape, device=device)
+
+    assignment = batch_linear_assignment(cost)
+
+    assert assignment.shape == shape[:2]
+    assert assignment.dtype == torch.long
+    assert assignment.device == cost.device
+    if device != "meta":
+        assert bool((assignment == -1).all())
+
+
 @pytest.mark.parametrize("validate", ["full", "off"])
 def test_batch_linear_assignment_indices_accept_both_validate_modes_on_the_host(validate):
     """Give the same pairs under either mode, since SciPy validates on every host path."""
@@ -546,6 +625,7 @@ def test_batch_linear_assignment_indices_accept_costs_requiring_grad():
     assert torch.equal(rows, scipy_indices(cost.detach())[0])
 
 
+@pytest.mark.parametrize("validate", ["full", "off"])
 @pytest.mark.parametrize(
     ("cost", "error", "message"),
     [
@@ -553,13 +633,54 @@ def test_batch_linear_assignment_indices_accept_costs_requiring_grad():
         pytest.param(torch.zeros(1, 2, 2, dtype=torch.complex64), TypeError, "Complex costs", id="complex"),
         pytest.param(torch.zeros(0, 2, 2, dtype=torch.complex64), TypeError, "Complex costs", id="complex-empty"),
         pytest.param(torch.tensor([[[0.0, float("nan")]]]), ValueError, "invalid numeric entries", id="nan"),
+        pytest.param(
+            torch.tensor([[[0.0, float("-inf")]]]), ValueError, "invalid numeric entries", id="negative-infinity"
+        ),
         pytest.param(torch.full((1, 2, 2), float("inf")), ValueError, "infeasible", id="infeasible"),
     ],
 )
-def test_batch_linear_assignment_indices_raise_the_assignment_errors(cost, error, message):
-    """Reject the inputs batch_linear_assignment rejects, with the same exception types."""
+def test_batch_linear_assignment_indices_raise_the_assignment_errors(cost, error, message, validate):
+    """Reject the inputs batch_linear_assignment rejects, with the same exception types, in either mode on CPU."""
     with pytest.raises(error, match=message):
-        batch_linear_assignment_indices(cost)
+        batch_linear_assignment_indices(cost, validate=validate)
+
+
+@pytest.mark.parametrize("validate", ["full", "off"])
+@pytest.mark.parametrize(
+    ("cost", "message"),
+    [
+        pytest.param(torch.tensor([[[0.0, float("nan")]]]), "invalid numeric entries", id="nan"),
+        pytest.param(torch.tensor([[[0.0, float("-inf")]]]), "invalid numeric entries", id="negative-infinity"),
+        pytest.param(torch.full((1, 2, 2), float("inf")), "infeasible", id="infeasible"),
+    ],
+)
+@pytest.mark.parametrize(
+    "place",
+    [
+        pytest.param(lambda cost: _device_proxy(cost, "meta"), id="non-cuda-device"),
+        pytest.param(lambda cost: _device_proxy(cost, "cuda:0"), id="small-batch-on-a-triton-gpu"),
+        pytest.param(
+            lambda cost: cost.cuda(),
+            id="real-cuda",
+            marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available"),
+        ),
+    ],
+)
+def test_host_routed_indices_report_invalid_costs_in_either_validate_mode(monkeypatch, place, cost, message, validate):
+    """Raise SciPy's error under validate="off" too, since only Triton-routed calls skip error reporting."""
+
+    def triton_unexpected():
+        raise AssertionError("a single problem was sent to the Triton backend")
+
+    # An eligible GPU sends a single problem to SciPy, so the Triton backend must never be loaded.
+    monkeypatch.setattr(assignment_module, "_cuda_uses_triton", lambda _cost: True)
+    monkeypatch.setattr(assignment_module, "_require_triton_backend", triton_unexpected)
+    host_solves = record_solves(monkeypatch, assignment_module, "_solve_on_host")
+
+    with pytest.raises(ValueError, match=message):
+        batch_linear_assignment_indices(place(cost), validate=validate)
+
+    assert host_solves == [tuple(cost.shape)]
 
 
 class _UnhashableMode(str):

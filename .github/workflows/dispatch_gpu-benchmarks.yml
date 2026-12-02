@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: "Branch or commit SHA to benchmark"
+        description: "Branch or commit SHA to benchmark; its own runner and benchmark script run, so it must have .modal/runner.py and the chosen preset, or the run fails early"
         required: false
         default: ""
       gpu:

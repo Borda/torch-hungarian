@@ -14,6 +14,10 @@ Usage:
 
 The Modal lane runs this inside one container: ``modal run .modal/runner.py --benchmark-preset ab
 --ab-reference <sha>``.
+
+The exit code is 0 whenever every comparison has a PASS or FAIL verdict, because a FAIL is a measured
+result. An INCOMPLETE verdict exits with :data:`INCOMPLETE_EXIT_CODE`, after the tables are written, and
+invalid evidence or a failed subprocess stops the run with an error.
 """
 
 from __future__ import annotations
@@ -50,6 +54,22 @@ PRESET_SHAPES: dict[str, frozenset[tuple[int, int, int]]] = {
 #: The lane that is compared: the public call with full validation.
 BACKEND = "public_cuda"
 VALIDATION = "full"
+
+#: Exit code when a comparison lacks full matched shape coverage, so the run cannot support a verdict.
+#: It differs from 1 (an uncaught error) and 2 (a command-line error).
+INCOMPLETE_EXIT_CODE = 3
+
+#: Measurement-scope label that every Triton record of a benchmark from before release 0.2.0 carried, in every
+#: validation mode.
+_HISTORICAL_VALIDATION_LABEL = "solver validation"
+
+#: Labels the current benchmark writes instead: the in-kernel check in every mode, and the checked-mode
+#: work outside the kernel in every mode but ``off``. The timing boundary, the full public call, is the same.
+_IN_KERNEL_VALIDATION_LABEL = "in-kernel validation"
+_CHECKED_MODE_VALIDATION_LABEL = "checked-mode validation outside the kernel"
+
+#: Relative tolerance between a record's aggregate warm median and the median recomputed from its rounds.
+_AGGREGATE_REL_TOL = 1e-9
 
 #: Environment variables that would point the harness at another checkout or revision.
 _FOREIGN_ENVIRONMENT = ("TLA_BENCHMARK_SOURCE_PATH", "TLA_BENCHMARK_GIT_REVISION")
@@ -90,13 +110,17 @@ def build_runs(reference: str, candidate: str, extra_candidates: tuple[str, ...]
     return [Run("reference", reference), Run("candidate", candidate), *extras, Run("reference repeat", reference)]
 
 
+def _is_positive_time(value: object) -> bool:
+    """Return whether ``value`` is a finite positive number of milliseconds, never a bool or a string."""
+    return type(value) in (int, float) and math.isfinite(value) and value > 0
+
+
 def _check_record(record: object, revision: str, repo: Path, rounds: int, path: Path) -> None:
     """Raise unless one benchmark record is a clean, exact, isolated measurement of ``revision``."""
     if not isinstance(record, dict) or record.get("record_type") != "case" or record.get("status") != "measured":
         raise ValueError(f"Non-measured record in {path}")
     source = record["run_metadata"]["source"]
     stats = record["process_statistics"]
-    median = stats["warm_median_ms"]["median"]
     checks = {
         "revision": source["benchmark_git_revision"] == revision,
         "label": record["run_label"] == RUN_LABEL,
@@ -109,11 +133,49 @@ def _check_record(record: object, revision: str, repo: Path, rounds: int, path: 
         "implementation": record.get("implementation") == "triton",
         "parity": record["parity"].get("exact") is True,
         "rounds": stats["status"] == "measured" and stats["rounds"] == list(range(rounds)),
-        "median": type(median) in (int, float) and math.isfinite(median) and median > 0,
+        "median": _is_positive_time(stats["warm_median_ms"]["median"]),
+        "round median": _is_positive_time(record["timing"]["warm_ms"]["median"]),
     }
     failed = [name for name, passed in checks.items() if not passed]
     if failed:
         raise ValueError(f"Unexpected provenance or incomplete rounds in {path}: {', '.join(failed)}")
+
+
+def _round_medians(records: list[dict]) -> dict[Shape, list[float]]:
+    """Group each round's own warm median by shape; the benchmark aggregates exactly these values."""
+    rounds: dict[Shape, list[float]] = {}
+    for record in records:
+        rounds.setdefault(shape_of(record), []).append(record["timing"]["warm_ms"]["median"])
+    return rounds
+
+
+def _same_samples(samples: object, expected: list[float]) -> bool:
+    """Return whether ``samples`` holds the ``expected`` per-round medians in any order."""
+    if not isinstance(samples, list) or len(samples) != len(expected):
+        return False
+    pairs = zip(sorted(samples), sorted(expected))
+    return all(
+        _is_positive_time(sample) and math.isclose(sample, value, rel_tol=_AGGREGATE_REL_TOL) for sample, value in pairs
+    )
+
+
+def _check_aggregates(records: list[dict], path: Path) -> None:
+    """Raise unless every row of a shape carries the aggregate of that shape's own per-round medians.
+
+    Each round's row repeats the shape's aggregate. A row whose aggregate came from other rounds would
+    otherwise decide the verdict whenever it happened to be read last.
+    """
+    rounds = _round_medians(records)
+    for record in records:
+        shape = shape_of(record)
+        aggregate = record["process_statistics"]["warm_median_ms"]
+        expected = statistics.median(rounds[shape])
+        median_agrees = math.isclose(aggregate["median"], expected, rel_tol=_AGGREGATE_REL_TOL)
+        if not median_agrees or not _same_samples(aggregate.get("samples"), rounds[shape]):
+            raise ValueError(
+                f"Process statistics in {path} disagree with the per-round warm medians of shape {shape}, "
+                f"round {record['process_round']}"
+            )
 
 
 def validated_records(path: Path, revision: str, repo: Path, rounds: int) -> list[dict]:
@@ -129,7 +191,8 @@ def validated_records(path: Path, revision: str, repo: Path, rounds: int) -> lis
         The parsed records.
 
     Raises:
-        ValueError: A record is not a clean exact measurement, or a case lacks a round or repeats one.
+        ValueError: A record is not a clean exact measurement, a case lacks a round or repeats one, or a
+            row's aggregate warm median disagrees with the per-round medians of its shape.
     """
     records = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
     if not records:
@@ -144,6 +207,7 @@ def validated_records(path: Path, revision: str, repo: Path, rounds: int) -> lis
     shapes = {shape for shape, _ in seen}
     if seen != {(shape, round_) for shape in shapes for round_ in range(rounds)}:
         raise ValueError(f"Some case in {path} lacks a round: {len(seen)} records for {len(shapes)} shapes")
+    _check_aggregates(records, path)
     return records
 
 
@@ -154,8 +218,28 @@ def shape_of(record: dict) -> Shape:
 
 
 def warm_medians(records: list[dict]) -> dict[Shape, float]:
-    """Return each shape's median warm time in milliseconds across the process rounds."""
-    return {shape_of(r): r["process_statistics"]["warm_median_ms"]["median"] for r in records}
+    """Return each shape's median warm time in milliseconds across the process rounds.
+
+    The median is recomputed from every round's own warm median, so it does not depend on the order of
+    the rows. :func:`validated_records` has already checked it against each row's aggregate.
+    """
+    return {shape: statistics.median(values) for shape, values in _round_medians(records).items()}
+
+
+def _current_scope_labels(included: list[str], validation_mode: str) -> list[str]:
+    """Translate the validation label of an older benchmark into the labels the current one writes.
+
+    Only the one known historical label is translated, the way the current benchmark derives its labels
+    from the validation mode, so a record that lacks a validation label or carries an unknown one still
+    differs from a current record.
+    """
+    current = [_IN_KERNEL_VALIDATION_LABEL]
+    if validation_mode != "off":
+        current.append(_CHECKED_MODE_VALIDATION_LABEL)
+    labels: list[str] = []
+    for label in included:
+        labels.extend(current if label == _HISTORICAL_VALIDATION_LABEL else [label])
+    return sorted(labels)
 
 
 def measurement_protocols(records: list[dict]) -> dict[Shape, dict]:
@@ -166,11 +250,10 @@ def measurement_protocols(records: list[dict]) -> dict[Shape, dict]:
         try:
             warm = record["timing"]["warm_ms"]
             scope = record["measurement_scope"]
-            # The newer producer labels validation substeps within the same full public-call boundary.
-            validation_annotations = {"in-kernel validation", "checked-mode validation outside the kernel"}
+            # An older benchmark wrote one validation label for the same full public-call boundary.
             scope = {
                 **scope,
-                "included": sorted(set(scope["included"]) - validation_annotations),
+                "included": _current_scope_labels(scope["included"], record["validation_mode"]),
                 "excluded": sorted(scope["excluded"]),
             }
             protocol = {
@@ -249,6 +332,11 @@ def missing_shapes(comparison: Comparison) -> list[Shape]:
     return sorted(PRESET_SHAPES.get(comparison.preset, frozenset()) ^ set(comparison.candidate))
 
 
+def is_complete(comparison: Comparison) -> bool:
+    """Return whether the comparison covers exactly its preset's workload, so it can support a verdict."""
+    return not comparison.skipped and not missing_shapes(comparison)
+
+
 def verdict(comparison: Comparison, gain_threshold: float, guard: float) -> str:
     """State whether a comparison passes: a gain on the gated preset, no slowdown on the guard preset.
 
@@ -256,7 +344,7 @@ def verdict(comparison: Comparison, gain_threshold: float, guard: float) -> str:
     use the worst candidate ratio. A subset of the preset's workload, whether the passes disagree or
     all omit the same shapes, only supports a diagnostic table.
     """
-    if comparison.skipped or missing_shapes(comparison):
+    if not is_complete(comparison):
         return f"INCOMPLETE: {comparison.preset} lacks full matched shape coverage"
     median = statistics.median(comparison.candidate.values())
     drift = statistics.median(abs(ratio - 1.0) for ratio in comparison.repeat.values())
@@ -398,7 +486,7 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--presets",
         default=",".join(PRESETS),
-        help="comma-separated; rfdetr uses the gain threshold and other presets use the slowdown guard",
+        help=f"comma-separated subset of {','.join(PRESETS)}; rfdetr is gated on the gain, wide on the guard",
     )
     parser.add_argument("--process-rounds", type=int, default=3)
     parser.add_argument("--gain-threshold", type=float, default=0.90, help="largest median ratio that counts as a gain")
@@ -411,20 +499,34 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
     arguments.extra_candidates = tuple(filter(None, arguments.extra_candidates.split(",")))
     if any(len(revision) != 40 for revision in arguments.extra_candidates):
         parser.error("--extra-candidates must be full 40-character commits")
+    # Only a preset with a fixed workload can reach a verdict, so any other would always end INCOMPLETE.
+    arguments.presets = tuple(filter(None, arguments.presets.split(",")))
+    if not arguments.presets:
+        parser.error("--presets must name at least one preset")
+    if unsupported := sorted(set(arguments.presets) - set(PRESET_SHAPES)):
+        parser.error(f"--presets accepts only {', '.join(PRESET_SHAPES)}; unsupported: {', '.join(unsupported)}")
+    if len(set(arguments.presets)) != len(arguments.presets):
+        parser.error("--presets names a preset more than once")
     return arguments
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Run the comparison, write the records and the summary, and return a non-zero code on bad evidence."""
+    """Run the comparison, write the records and the summary, and return the exit code.
+
+    Returns:
+        0 when every comparison reached a PASS or FAIL verdict, or :data:`INCOMPLETE_EXIT_CODE` when any
+        comparison lacks full matched shape coverage. Invalid evidence raises instead.
+    """
     arguments = parse_arguments(argv)
     runs = build_runs(arguments.reference, arguments.candidate, arguments.extra_candidates)
-    presets = arguments.presets.split(",")
+    presets = list(arguments.presets)
     arguments.output_dir.mkdir(parents=True, exist_ok=True)
     summary_path = arguments.output_dir / "benchmark-ab.txt"
     combined = arguments.output_dir / "benchmark-ab.jsonl"
     summary_path.unlink(missing_ok=True)
     combined.write_text("", encoding="utf-8")
     sections = []
+    incomplete = []
     with tempfile.TemporaryDirectory(prefix="torch-hungarian-ab-") as scratch:
         repo = Path(scratch) / "repo"
         subprocess.run(["git", "clone", "-q", arguments.repo_url, str(repo)], check=True)
@@ -439,8 +541,13 @@ def main(argv: list[str] | None = None) -> int:
             for index in range(1, len(runs) - 1):
                 comparison = compare(preset, medians[0], medians[index], medians[-1], runs[index].label)
                 sections.append(format_comparison(comparison, arguments.gain_threshold, arguments.guard))
+                if not is_complete(comparison):
+                    incomplete.append(f"{preset} ({runs[index].label})")
             summary_path.write_text("\n\n".join(sections) + "\n", encoding="utf-8")
     print("\n\n".join(sections))
+    if incomplete:
+        print(f"INCOMPLETE: no verdict for {', '.join(incomplete)}; see {summary_path}", file=sys.stderr)
+        return INCOMPLETE_EXIT_CODE
     return 0
 
 
