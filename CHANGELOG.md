@@ -109,12 +109,12 @@
 ### Changed
 
 - Continue the project as a fork:
-  - Continue the project as the [Borda/torch-hungarian](https://github.com/Borda/torch-hungarian) fork, published on PyPI as `torch-hungarian`. Ivan Karpukhin remains the author of the original project and of the `v0.0.x` compiled CUDA line; Jirka Borovec is the maintainer of this fork.
+  - Continue the project as the [Borda/torch-hungarian](https://github.com/Borda/torch-hungarian) fork, published on PyPI as `torch-hungarian`. Ivan Karpukhin remains the author of the original project and of the v0.0.x compiled CUDA line; Jirka Borovec is the maintainer of this fork.
   - Keep the import name `torch_linear_assignment`, so code written against the upstream project and against `torch-hungarian==0.1.0rc0` needs no change.
   - Point the package metadata, README badges, install command, and Colab reproduction cells at the fork, and add source, changelog, and upstream project URLs.
 - Recognize both distributions in the benchmark and legacy targets:
-  - Resolve the installed version from `torch-hungarian` first and from `torch-linear-assignment` second in `tests/benchmark.py` and `make benchmark`, so the fork and the frozen `v0.0.6` upstream baseline are both recognized.
-  - Uninstall `torch-hungarian` in `make install-legacy` before installing the `v0.0.6` baseline. Both distributions provide `torch_linear_assignment`, so without this the target could report the fork's version while running the legacy backend.
+  - Resolve the installed version from `torch-hungarian` first and from `torch-linear-assignment` second in `tests/benchmark.py` and `make benchmark`, so the fork and the frozen v0.0.6 upstream baseline are both recognized.
+  - Uninstall `torch-hungarian` in `make install-legacy` before installing the v0.0.6 baseline. Both distributions provide `torch_linear_assignment`, so without this the target could report the fork's version while running the legacy backend.
 - Raise the PyTorch floor from `1.12.0` to `2.0.0`. The Triton path already required `2.4` at runtime, and the SciPy fallback carries the older environments no further.
 - Modernize the packaging:
   - Declare all packaging metadata in `pyproject.toml` through the standard `[project]` table and delete `setup.py`. The published runtime requirements are unchanged; `Home-page` becomes a `Homepage` project URL, and the author and maintainer fields take their canonical `Name <email>` form.
@@ -126,8 +126,8 @@
 ### Removed
 
 - Remove the legacy CUDA code:
-  - Remove the legacy CUDA and C++ sources, the `TLA_BUILD_LEGACY_CUDA` opt-in build, and the in-process `legacy_cuda` benchmark backend. The `v0.1.0+` public API never dispatched to that extension, nothing built or tested it, and the sources remain available upstream and in this repository's history.
-  - Legacy comparisons keep working through the documented cross-environment route: `make install-legacy` installs the exact PyPI `v0.0.6` baseline, and `make benchmark` still identifies, pins, and accepts a run that executes `legacy_cuda`.
+  - Remove the legacy CUDA and C++ sources, the `TLA_BUILD_LEGACY_CUDA` opt-in build, and the in-process `legacy_cuda` benchmark backend. The v0.1.0+ public API never dispatched to that extension, nothing built or tested it, and the sources remain available upstream and in this repository's history.
+  - Legacy comparisons keep working through the documented cross-environment route: `make install-legacy` installs the exact PyPI v0.0.6 baseline, and `make benchmark` still identifies, pins, and accepts a run that executes `legacy_cuda`.
 
 ### Fixed
 
@@ -144,7 +144,7 @@
   - Add a lazy Triton CUDA backend for Linux NVIDIA GPUs with compute capability 8.0 or newer and Torch 2.4 or newer.
   - Add exact SciPy parity, dtype, autocast, non-finite input, non-default stream, and large-batch regression coverage for the Triton solver.
 - Add benchmark evidence tooling:
-  - Add reproducible author-run GPU validation and JSONL benchmark reporting with paired SciPy and legacy `v0.0.6` comparisons.
+  - Add reproducible author-run GPU validation and JSONL benchmark reporting with paired SciPy and legacy v0.0.6 comparisons.
   - Add a fresh-process benchmark harness: every case runs in its own interpreter with a unique empty Triton cache, retains raw cold and warm samples, and enforces exact SciPy parity on each measured call.
   - Add self-authenticating JSONL evidence that binds every record to the benchmark Git revision and source digest, the imported package origin and digest, the executed backend module digest, the input digest, the CPU model, dependency versions, and available `nvidia-smi` state.
   - Add `make benchmark-evidence` for paired `off`, `nonfinite_only`, `infeasibility_flag_only`, and `full` validation-overhead, memory, and isolated cold-compilation records across five process rounds.
@@ -161,13 +161,13 @@
   - Fall back to SciPy on unsupported CUDA runtimes and return the assignment to the input device.
 - Tighten the benchmark and legacy-baseline tooling:
   - Make `make benchmark` fail closed by default: missing GPU or backend execution, out-of-memory, worker failure, package or implementation identity mismatch, incomplete process rounds, and parity failure all exit nonzero. `--allow-incomplete` is only for CPU-only diagnostics, and its rows remain ineligible for performance acceptance.
-  - Pin `make install-legacy` to the exact PyPI `v0.0.6` baseline and fail if the checkout shadows that installed distribution.
+  - Pin `make install-legacy` to the exact PyPI v0.0.6 baseline and fail if the checkout shadows that installed distribution.
 - Split the publish workflow into separate build and publish jobs, pin action digests, publish through a protected environment with trusted publishing, and verify both the wheel and the source distribution against the release tag from outside the workspace.
 
 ### Migration
 
 - Existing `batch_linear_assignment` and `assignment_to_indices` calls do not require API changes.
-- Users who require the compiled CUDA implementation, including execution on T4 (`sm_75`), should remain on the maintenance-only `v0.0.x` release line. Release `v0.0.6` can be installed with `python -m pip install "torch-linear-assignment==0.0.6"`.
+- Users who require the compiled CUDA implementation, including execution on T4 (`sm_75`), should remain on the maintenance-only v0.0.x release line. Release v0.0.6 can be installed with `python -m pip install "torch-linear-assignment==0.0.6"`.
 - The Triton path requires Linux, an NVIDIA GPU with compute capability 8.0 or newer, Torch 2.4 or newer, and Triton. Other supported environments continue through SciPy.
 
 ### Validation status
