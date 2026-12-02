@@ -16,7 +16,7 @@ on:
         type: string
         default: ""
       gpu:
-        description: "Modal GPU type without a device count; compute capability 8.0+ only, so no T4. L4 also allows A10 and L40S"
+        description: "Modal GPU type only, such as L4 or H100; a device count suffix like L4:2 is rejected, use nb_devices. Compute capability 8.0+ only, so no T4. The L4 request also allows A10 and L40S when the tested revision has the current runner; a revision from before it requests only the named type"
         required: false
         type: string
         default: "L4"
@@ -55,6 +55,7 @@ jobs:
     outputs:
       sha: ${{ steps.checkout.outputs.commit }}
       legs: ${{ steps.devices.outputs.legs }}
+      multi_selector: ${{ steps.devices.outputs.multi_selector }}
     steps:
     # Resolve a moving branch once so both the matrix and the report refer to the same workload revision.
     - id: checkout
@@ -75,29 +76,51 @@ jobs:
       id: devices
       env:
         REQUESTED_DEVICES: ${{ inputs.nb_devices }}
+        REQUESTED_GPU: ${{ inputs.gpu }}
       run: |
         import json
         import os
+        import re
         import subprocess
 
         requested = os.environ["REQUESTED_DEVICES"]
-        # Older workload revisions have the original tests but no multi_device marker. Inspect the
-        # tracked suite without importing code from the requested revision.
-        grep = subprocess.run(
-            ["git", "grep", "-q", "-E", r"^[[:space:]]*@pytest\.mark\.multi_device", "HEAD", "--", "tests/"],
-            check=False,
+        # The device count belongs in nb_devices: each leg appends its own count to the GPU type, so a
+        # suffixed request such as L4:2 would ask the one-device leg for two GPUs and build L4:2:2.
+        gpu = os.environ["REQUESTED_GPU"]
+        assert re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", gpu), (
+            f"gpu must be a Modal GPU type without a device count, such as L4 or H100; got {gpu!r}. "
+            "Select the device counts with nb_devices"
         )
-        assert grep.returncode in (0, 1), "could not inspect the workload revision for multi_device tests"
-        has_multi_device = grep.returncode == 0
+
+
+        def has_tests(pattern: str) -> bool:
+            """Report whether the tracked suite of the revision matches; no code of it is imported."""
+            grep = subprocess.run(["git", "grep", "-q", "-E", pattern, "HEAD", "--", "tests/"], check=False)
+            assert grep.returncode in (0, 1), "could not inspect the workload revision for multi-device tests"
+            return grep.returncode == 0
+
+
+        # Current revisions mark their two-device tests; the 0.1.0 revision has the same kind of test
+        # without the marker, so it is selected by name.
+        if has_tests(r"^[[:space:]]*@pytest\.mark\.multi_device"):
+            multi_selector = "-m multi_device"
+        elif has_tests(r"^[[:space:]]*def test_[a-z0-9_]*isolates_two_cuda_devices"):
+            multi_selector = "-k isolates_two_cuda_devices"
+        else:
+            multi_selector = ""
+        has_multi_device = bool(multi_selector)
 
         legs = json.loads(requested) if requested else [1, 2] if has_multi_device else [1]
         assert isinstance(legs, list) and legs, "nb_devices must be a non-empty JSON list"
         assert all(type(n) is int and n > 0 for n in legs), "nb_devices must hold positive integers"
         assert len(set(legs)) == len(legs), "nb_devices must hold distinct counts"
-        assert has_multi_device or max(legs) == 1, "this workload revision has no multi_device tests; use nb_devices=[1]"
+        assert has_multi_device or max(legs) == 1, (
+            "this workload revision has no multi_device marker and no two-device isolation test; use nb_devices=[1]"
+        )
 
         with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
             print(f"legs={json.dumps(legs)}", file=output)
+            print(f"multi_selector={multi_selector}", file=output)
       shell: python
 
   gpu-tests-run:
@@ -146,7 +169,7 @@ jobs:
         # command line, so workflow inputs cannot inject shell syntax.
         TEST_PATH: ${{ inputs.test_path }}
         # Only the multi-device tests need the extra GPUs; the one-device leg already ran the rest.
-        PYTEST_ARGS: ${{ matrix.nb_devices > 1 && format('{0} -m multi_device', inputs.pytest_args) || inputs.pytest_args }}
+        PYTEST_ARGS: ${{ matrix.nb_devices > 1 && format('{0} {1}', inputs.pytest_args, needs.gpu-tests-resolve.outputs.multi_selector) || inputs.pytest_args }}
         MIN_DEVICES: ${{ matrix.nb_devices }}
       run: |
         # A workload revision from before the runner was renamed still has the old file name.
@@ -168,7 +191,8 @@ jobs:
 
   gpu-tests-report:
     needs: [gpu-tests-resolve, gpu-tests-run]
-    if: always() && github.event_name == 'pull_request' && needs.gpu-tests-resolve.result == 'success'
+    # Runs when the resolver failed too: the report then says so, and the trigger label is still removed.
+    if: always() && github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       # `actions: read` lets the script read each leg's job result.
@@ -192,6 +216,7 @@ jobs:
         path: test-outputs
 
     - name: Comment the result on the pull request
+      if: needs.gpu-tests-resolve.result == 'success'
       uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
       env:
         GPU_JOB_RESULT: ${{ needs.gpu-tests-run.result }}
@@ -203,7 +228,25 @@ jobs:
           const { report } = require('./.github/scripts/gpu-test-report.js');
           await report({ github, context, core });
 
+    # The run job is skipped when the resolver fails, so the shared reporter has no legs to read.
+    - name: Comment that the resolver failed
+      if: always() && needs.gpu-tests-resolve.result != 'success'
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
+      env:
+        RESOLVE_RESULT: ${{ needs.gpu-tests-resolve.result }}
+      with:
+        script: |
+          const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+          await github.rest.issues.createComment({
+            owner: context.repo.owner,
+            repo: context.repo.repo,
+            issue_number: context.payload.pull_request.number,
+            body: `GPU tests did not run: the resolver job ended \`${process.env.RESOLVE_RESULT}\` before any GPU was requested. See the [run log](${runUrl}) for the reason. The \`run-gpu-tests\` label was removed; apply it again to retry.`,
+          });
+
+    # Runs whatever happened above, so a failed resolver or report never leaves the label attached.
     - name: Remove the trigger label
+      if: always()
       uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
       continue-on-error: true
       with:

@@ -78,6 +78,28 @@ jobs:
         ref: ${{ needs.gpu-benchmarks-resolve.outputs.sha }}
         persist-credentials: false
 
+    # The revision's own runner and benchmark script run on Modal, so an older revision may lack the
+    # preset. Fail here with the reason instead of after an image build.
+    - name: Check the revision supports the preset
+      env:
+        PRESET: ${{ matrix.preset }}
+      run: |
+        fail() { echo "::error::$1"; exit 1; }
+        [ -f .modal/runner.py ] || fail "this revision has no .modal/runner.py, so it cannot run benchmark presets; benchmark a newer revision"
+        grep -q -e '--benchmark-preset\|benchmark_preset' .modal/runner.py \
+          || fail "this revision's .modal/runner.py has no --benchmark-preset option"
+        if [ "$PRESET" = ab ]; then
+          [ -f benchmarks/revision_ab.py ] || fail "this revision has no benchmarks/revision_ab.py, so the ab preset is unavailable; benchmark a newer revision"
+          grep -q 'AB_PRESET\|ab-reference\|ab_reference' .modal/runner.py \
+            || fail "this revision's .modal/runner.py has no ab entry point (--ab-reference)"
+        else
+          script=benchmarks/benchmark.py
+          [ -f "$script" ] || script=tests/benchmark.py
+          [ -f "$script" ] || fail "this revision has neither benchmarks/benchmark.py nor tests/benchmark.py"
+          grep -q "^[[:space:]]*\"$PRESET\":" "$script" \
+            || fail "$script of this revision defines no '$PRESET' preset; benchmark a newer revision or choose another preset"
+        fi
+
     - name: Set up Python
       uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
       with:
@@ -108,9 +130,8 @@ jobs:
         BENCHMARK_ARGS: ${{ inputs.benchmark_args }}
         AB_REFERENCE: ${{ inputs.reference }}
       run: |
-        # A workload revision from before the runner was renamed still has the old file name.
+        # The "Check the revision supports the preset" step already required this runner.
         runner=.modal/runner.py
-        [ -f "$runner" ] || runner=.modal/test_runner.py
         args=(--benchmark-preset "$PRESET" --benchmark-args="$BENCHMARK_ARGS")
         if [ "$PRESET" = ab ]; then
           args+=(--ab-reference="$AB_REFERENCE")

@@ -86,6 +86,11 @@
   .w32 { opacity: 0; animation: kw32 28.0s ease-in-out infinite; }
   @keyframes ka33 { 0%, 83.57% { opacity: 0 } 84.77%, 95% { opacity: 1 } 99%, 100% { opacity: 0 } }
   .a33 { opacity: 0; animation: ka33 28.0s ease-in-out infinite; }
+
+  @media (prefers-reduced-motion: reduce) {
+    * { animation: none !important; }
+    .a2, .a24, .a33 { opacity: 1; }
+  }
 </style>
 <rect class="bg" x="1" y="1" width="938" height="448" rx="14"/>
 <text class="title" x="36" y="42">Solving it, one worker at a time</text>

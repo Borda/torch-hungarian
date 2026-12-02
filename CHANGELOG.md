@@ -1,6 +1,30 @@
 # Changelog
 
-## 0.2.0 - 2026-12-02
+## Unreleased
+
+### Changed
+
+- Rework how the hosted GPU lanes check and report their runs:
+  - Accept only a bare GPU type in the `gpu` input, so `L4:2` is rejected and the device count comes from `nb_devices`. Manual benchmark dispatch checks that the selected revision defines the chosen preset before starting Modal.
+  - Select the two-GPU isolation tests by name on a revision that predates the `multi_device` marker, and comment on the pull request and remove the label when the resolver step fails instead of leaving the label in place.
+  - Mark the pull request comments with an outcome marker (✅ success, ❌ failure, 🚫 cancelled, ⏭️ skipped, ❔ unknown), and give a heading for any outcome but success its name in words.
+  - Match only pytest's real final line for the test comment's totals, so a diagnostic such as `2 failed in 0.10s` in a log is not mistaken for it, and say so when a log has none. A log or table that contains a Markdown fence no longer breaks the comment.
+  - List every unmeasured benchmark record in the run summary, and keep the pull request comment to the table and up to 20 records per preset, with the rest in the run summary and the uploaded JSONL. Report a preset whose results or results table are missing as ⚠️ rather than green, and list the unmeasured records the JSONL holds even when the table is missing.
+- Make `make install-rfdetr` refuse to run on a platform other than Linux unless `RFDETR_ANY_PLATFORM=1` is set, and install nothing in that case. Make `make validate-gpu` say that it is a local run and name the hosted Modal triggers.
+- Rewrite reference-style link definitions in `.github/scripts/readme_absolute_urls.py` like inline links, and leave fenced code, indented code and inline code spans alone.
+- Fail the Modal test lane with pytest's no-tests code 5 when the run exits cleanly but no selected test passed, such as a CUDA-only selection that skips on the host. The log ends with `NO TEST PASSED` and the reason. Refuse a comma-separated `MODAL_GPU` for benchmark and `ab` runs, which measure one device, and start their saved tables with `GPU: <device used> (requested <request>)`.
+
+### Fixed
+
+- Return the result for a cost with no problems, no workers or no tasks without a host solve. `batch_linear_assignment` and `batch_linear_assignment_indices` used to make one SciPy call per problem, and the indices call built the full `(B, W)` assignment first, so a large `(B, W, 0)` input could exhaust memory. The result is built on the input's device, and an empty cost on a device that cannot copy to the host, such as `meta`, now returns instead of raising.
+- Close gaps in the benchmark harness and the A/B comparison:
+  - Exit nonzero on an exact-parity failure even with `--allow-incomplete`, which now waives only incomplete measurements.
+  - Withhold the CPU/GPU speedup when the rows are not comparable: the public call ran SciPy, the two lanes solved different inputs, or a round did not complete. The table cell shows `withheld` with the reason listed below it, and JSONL records carry `speedup_withheld` instead of `speedup_vs_scipy_cpu`. A row shows exact parity only when every round completed.
+  - Label batches that the public call solves with SciPy on purpose, while Triton could run, as `scipy_host_routed` instead of `scipy_fallback`. `--expect-implementation triton` accepts them, so `make benchmark BENCHMARK_ARGS="--batches 1"` works on a supported GPU. Such rows are never acceptance evidence.
+  - Free each launch's workspace before the next one in the CUDA-event timing, which kept two workspaces alive.
+  - Accept a reference revision from before v0.2.0 in the A/B comparison, which wrote a different measurement-scope label and was always rejected. Reject a record whose warm-median aggregate contradicts its per-round medians, and reject `--presets` names other than `rfdetr` and `wide`. An `INCOMPLETE` comparison now writes its tables and then exits with code 3, so the Modal lane fails instead of passing without a verdict; a `FAIL` verdict still exits 0.
+
+## v0.2.0 - 2026-12-02
 
 ### Added
 
@@ -9,9 +33,9 @@
   - For calls routed to Triton, `validate="off"` skips host flag readback and error reporting and allows CUDA graph capture after a side-stream warm-up. Invalid or infeasible costs then return unspecified indices. SciPy-backed paths always validate.
   - The README includes a CUDA graph example.
 - Add RF-DETR integration coverage and an example:
-  - Test the RF-DETR integration against RF-DETR's own SciPy matcher. `tests/integrations/test_rfdetr.py` compares RF-DETR 1.12.1's batched solve with its per-problem SciPy oracle at training shapes: 300 queries in 13 groups, 0 to 30 targets per image, several decoder layers, more targets than queries per group, and mixed query counts. Continuous costs must return the oracle's exact index pairs, and tied costs its objective. `tests/integrations/test_rfdetr_gpu.py` repeats the comparison on the Triton kernel and checks RF-DETR's CUDA matcher, single- and multi-layer, against the host matcher; each nonempty test overrides the small-batch routing rule and asserts that the kernel ran, so an unsupported GPU cannot turn it into SciPy against SciPy. The all-empty case has nothing to launch and skips that assertion.
+  - Test the RF-DETR integration against RF-DETR's own SciPy matcher. `tests/integrations/test_rfdetr.py` compares RF-DETR v1.12.1's batched solve with its per-problem SciPy oracle at training shapes: 300 queries in 13 groups, 0 to 30 targets per image, several decoder layers, more targets than queries per group, and mixed query counts. Continuous costs must return the oracle's exact index pairs, and tied costs its objective. `tests/integrations/test_rfdetr_gpu.py` repeats the comparison on the Triton kernel and checks RF-DETR's CUDA matcher, single- and multi-layer, against the host matcher; each nonempty test overrides the small-batch routing rule and asserts that the kernel ran, so an unsupported GPU cannot turn it into SciPy against SciPy. The all-empty case has nothing to launch and skips that assertion.
   - Add an `rfdetr` dependency group and `make install-rfdetr`, which installs the checkout after RF-DETR with `--no-deps` and fails unless the package is imported from the checkout. RF-DETR's `train` extra pins an older `torch-hungarian` and is not used. A separate CPU workflow job runs the host tests, and the Modal GPU image installs the group and checks the import origin at build time.
-  - Add `examples/rfdetr_integration.ipynb`, a GPU notebook for RF-DETR's solve. It runs RF-DETR 1.12.1's current `_solve_to_indices` next to the replacement built on `batch_linear_assignment_indices`, asserts both return identical `(rows, cols)`, times both at 52, 208 and 624 problems, and ends with an A/B run of the `rfdetr` benchmark preset at an identified post-release baseline and one pinned candidate on the same GPU, flagging shapes from the unrounded slowdown ratio.
+  - Add `examples/rfdetr_integration.ipynb`, a GPU notebook for RF-DETR's solve. It runs RF-DETR v1.12.1's current `_solve_to_indices` next to the replacement built on `batch_linear_assignment_indices`, asserts both return identical `(rows, cols)`, times both at 52, 208 and 624 problems, and ends with an A/B run of the `rfdetr` benchmark preset at an identified post-release baseline and one pinned candidate on the same GPU, flagging shapes from the unrounded slowdown ratio.
 - Extend the benchmark harness:
   - Add `--preset rfdetr` and `--preset wide` to the benchmark, with `make benchmark-rfdetr`, `make benchmark-wide`, and `modal run .modal/runner.py --benchmark-preset <name>`. A preset is a list of explicit `(batch, workers, tasks)` shapes, so one run can mix worker counts. Every Triton row also reports solver time from CUDA events. The window includes workspace initialization and in-kernel validation. It excludes dtype promotion, transpose, wrapper-side checks, host readback, error reporting, and result conversion.
   - Add a `readme` benchmark preset with the three batch-208 shapes of the README performance table, `make benchmark-readme`, and an explicit `readme` choice on `dispatch_gpu-benchmarks.yml`. `make benchmark-readme` and the Modal runner run five fresh-process rounds, three warmup calls and thirty repetitions by default; the bare `--preset readme` CLI defaults to three rounds and ten repetitions. It produces source-bound JSONL for separately labeled cold and warm measurements. In GitHub Actions, `all` and the `run-gpu-benchmarks` label still run `rfdetr` and `wide`. The benchmark workflow now removes its trigger label by the current name `run-gpu-benchmarks`.
@@ -43,7 +67,7 @@
 - Update the README and the PyPI description:
   - Make the README's relative paths absolute at release time, so the PyPI long description shows its images and links. `.github/scripts/readme_absolute_urls.py` runs in `publish-pkg.yml` before the build and rewrites each relative image to a `raw.githubusercontent.com` URL pinned to the released commit and each other relative file to a GitHub blob link, leaving anchors, absolute URLs and fenced code alone. A path that does not exist fails the build. The README keeps relative paths, which GitHub renders directly, and `tests/unittests/test_readme_absolute_urls.py` checks the script and the real README.
   - Redesign the README around a project-scope and credit note, a feature overview, three animated illustrations in `docs/assets/` (the problem, how the solver finds the matching step by step, and the CPU against the Triton kernel) and a static flowchart of how a call picks its backend, an API reference with its errors, practical notes, an integration section and a development guide with the make targets and the hosted GPU CI. The performance tables now come from one harness: L4, A100 and H100 rows from the `readme` preset (`validation=full`, five fresh-process rounds) showing the first call with the Triton kernels already on disk and the warm call, a separate cache-state first-call comparison per GPU, with the earlier shared-process measurements kept in a collapsed block under their old labels.
-  - State RF-DETR's current dependency in the README and `examples/rfdetr_integration.ipynb`. Releases 1.12.0 and 1.12.1 pin `torch-hungarian==0.1.0rc0`, while RF-DETR's `develop` branch depends on the upstream `torch-linear-assignment` distribution, which provides the same import name, so only one can be installed. The example now recommends `validate="off"` for RF-DETR's call sites, because its matcher checks `torch.isfinite` on the cost before assigning.
+  - State RF-DETR's current dependency in the README and `examples/rfdetr_integration.ipynb`. Releases v1.12.0 and v1.12.1 pin `torch-hungarian==0.1.0rc0`, while RF-DETR's `develop` branch depends on the upstream `torch-linear-assignment` distribution, which provides the same import name, so only one can be installed. The example now recommends `validate="off"` for RF-DETR's call sites, because its matcher checks `torch.isfinite` on the cost before assigning.
   - Refresh the README performance and first-call tables from L4, A100 and H100 runs at commit `52e32fe`, which includes the host-overhead change but predates the restored compile-time dimensions in #14. Warm speedups over SciPy now span 35.7x to 162.2x. A populated Triton cache cuts the first call to about 0.4 s on the A100 and H100, while the L4 stays near 1.2 s.
 
 ### Fixed
@@ -55,7 +79,7 @@
 - Reduce large common cost offsets in the Triton search when every finite row subtraction is exact. Matrices with unsafe shifts retain the original search arithmetic, so float32 costs with large row offsets keep an assignment as good as SciPy's.
 - Say which of its two conditions failed when the multi-layer RF-DETR GPU test asserts, and resolve the checkout path in the Modal import check the same way as the imported package path.
 
-## 0.1.0 - 2026-11-21
+## v0.1.0 - 2026-11-21
 
 ### Added
 
@@ -76,7 +100,7 @@
   - Bind benchmark evidence to each worker's imported dispatch source and record the benchmark checkout's dirty state even when the revision is supplied by the copied runner.
   - Bound benchmark workers to 900 seconds by default, configurable with `--worker-timeout-seconds`; record timeouts as ineligible `worker_timeout` results.
 
-## 0.1.0rc1 - 2026-09-08
+## v0.1.0rc1 - 2026-09-08
 
 ### Added
 
@@ -85,12 +109,12 @@
 ### Changed
 
 - Continue the project as a fork:
-  - Continue the project as the [Borda/torch-hungarian](https://github.com/Borda/torch-hungarian) fork, published on PyPI as `torch-hungarian`. Ivan Karpukhin remains the author of the original project and of the `0.0.x` compiled CUDA line; Jirka Borovec is the maintainer of this fork.
+  - Continue the project as the [Borda/torch-hungarian](https://github.com/Borda/torch-hungarian) fork, published on PyPI as `torch-hungarian`. Ivan Karpukhin remains the author of the original project and of the v0.0.x compiled CUDA line; Jirka Borovec is the maintainer of this fork.
   - Keep the import name `torch_linear_assignment`, so code written against the upstream project and against `torch-hungarian==0.1.0rc0` needs no change.
   - Point the package metadata, README badges, install command, and Colab reproduction cells at the fork, and add source, changelog, and upstream project URLs.
 - Recognize both distributions in the benchmark and legacy targets:
-  - Resolve the installed version from `torch-hungarian` first and from `torch-linear-assignment` second in `tests/benchmark.py` and `make benchmark`, so the fork and the frozen `0.0.6` upstream baseline are both recognized.
-  - Uninstall `torch-hungarian` in `make install-legacy` before installing the `0.0.6` baseline. Both distributions provide `torch_linear_assignment`, so without this the target could report the fork's version while running the legacy backend.
+  - Resolve the installed version from `torch-hungarian` first and from `torch-linear-assignment` second in `tests/benchmark.py` and `make benchmark`, so the fork and the frozen v0.0.6 upstream baseline are both recognized.
+  - Uninstall `torch-hungarian` in `make install-legacy` before installing the v0.0.6 baseline. Both distributions provide `torch_linear_assignment`, so without this the target could report the fork's version while running the legacy backend.
 - Raise the PyTorch floor from `1.12.0` to `2.0.0`. The Triton path already required `2.4` at runtime, and the SciPy fallback carries the older environments no further.
 - Modernize the packaging:
   - Declare all packaging metadata in `pyproject.toml` through the standard `[project]` table and delete `setup.py`. The published runtime requirements are unchanged; `Home-page` becomes a `Homepage` project URL, and the author and maintainer fields take their canonical `Name <email>` form.
@@ -102,8 +126,8 @@
 ### Removed
 
 - Remove the legacy CUDA code:
-  - Remove the legacy CUDA and C++ sources, the `TLA_BUILD_LEGACY_CUDA` opt-in build, and the in-process `legacy_cuda` benchmark backend. The `0.1.0+` public API never dispatched to that extension, nothing built or tested it, and the sources remain available upstream and in this repository's history.
-  - Legacy comparisons keep working through the documented cross-environment route: `make install-legacy` installs the exact PyPI `0.0.6` baseline, and `make benchmark` still identifies, pins, and accepts a run that executes `legacy_cuda`.
+  - Remove the legacy CUDA and C++ sources, the `TLA_BUILD_LEGACY_CUDA` opt-in build, and the in-process `legacy_cuda` benchmark backend. The v0.1.0+ public API never dispatched to that extension, nothing built or tested it, and the sources remain available upstream and in this repository's history.
+  - Legacy comparisons keep working through the documented cross-environment route: `make install-legacy` installs the exact PyPI v0.0.6 baseline, and `make benchmark` still identifies, pins, and accepts a run that executes `legacy_cuda`.
 
 ### Fixed
 
@@ -112,7 +136,7 @@
   - Pin `triton` in the hosted CI snapshot. The CPU-only PyTorch wheel omits the `triton` dependency that the CUDA wheel carries, so `pip check` failed on every matrix job.
   - Upload the CPU-only benchmark diagnostic only when the benchmark step actually ran, so a failing install no longer reports a second, misleading missing-artifact error.
 
-## 0.1.0rc0 - 2026-08-20
+## v0.1.0rc0 - 2026-08-20
 
 ### Added
 
@@ -120,7 +144,7 @@
   - Add a lazy Triton CUDA backend for Linux NVIDIA GPUs with compute capability 8.0 or newer and Torch 2.4 or newer.
   - Add exact SciPy parity, dtype, autocast, non-finite input, non-default stream, and large-batch regression coverage for the Triton solver.
 - Add benchmark evidence tooling:
-  - Add reproducible author-run GPU validation and JSONL benchmark reporting with paired SciPy and legacy `0.0.6` comparisons.
+  - Add reproducible author-run GPU validation and JSONL benchmark reporting with paired SciPy and legacy v0.0.6 comparisons.
   - Add a fresh-process benchmark harness: every case runs in its own interpreter with a unique empty Triton cache, retains raw cold and warm samples, and enforces exact SciPy parity on each measured call.
   - Add self-authenticating JSONL evidence that binds every record to the benchmark Git revision and source digest, the imported package origin and digest, the executed backend module digest, the input digest, the CPU model, dependency versions, and available `nvidia-smi` state.
   - Add `make benchmark-evidence` for paired `off`, `nonfinite_only`, `infeasibility_flag_only`, and `full` validation-overhead, memory, and isolated cold-compilation records across five process rounds.
@@ -137,13 +161,13 @@
   - Fall back to SciPy on unsupported CUDA runtimes and return the assignment to the input device.
 - Tighten the benchmark and legacy-baseline tooling:
   - Make `make benchmark` fail closed by default: missing GPU or backend execution, out-of-memory, worker failure, package or implementation identity mismatch, incomplete process rounds, and parity failure all exit nonzero. `--allow-incomplete` is only for CPU-only diagnostics, and its rows remain ineligible for performance acceptance.
-  - Pin `make install-legacy` to the exact PyPI `0.0.6` baseline and fail if the checkout shadows that installed distribution.
+  - Pin `make install-legacy` to the exact PyPI v0.0.6 baseline and fail if the checkout shadows that installed distribution.
 - Split the publish workflow into separate build and publish jobs, pin action digests, publish through a protected environment with trusted publishing, and verify both the wheel and the source distribution against the release tag from outside the workspace.
 
 ### Migration
 
 - Existing `batch_linear_assignment` and `assignment_to_indices` calls do not require API changes.
-- Users who require the compiled CUDA implementation, including execution on T4 (`sm_75`), should remain on the maintenance-only `0.0.x` release line. Release `0.0.6` can be installed with `python -m pip install "torch-linear-assignment==0.0.6"`.
+- Users who require the compiled CUDA implementation, including execution on T4 (`sm_75`), should remain on the maintenance-only v0.0.x release line. Release v0.0.6 can be installed with `python -m pip install "torch-linear-assignment==0.0.6"`.
 - The Triton path requires Linux, an NVIDIA GPU with compute capability 8.0 or newer, Torch 2.4 or newer, and Triton. Other supported environments continue through SciPy.
 
 ### Validation status

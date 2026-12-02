@@ -1,8 +1,8 @@
 """Compiled-GPU acceptance tests for the private Triton assignment backend.
 
 Most tests call the private wrapper to exercise the compiled backend directly. Tests that
-exercise public CUDA dispatch use the eligible-device fixture or assert that the compiled
-solve ran, since the public API can fall back to SciPy.
+exercise public CUDA dispatch count kernel launches, through the ``kernel_launches`` fixture or
+their own log, since the public API solves small batches and ineligible devices with SciPy.
 """
 
 import importlib
@@ -17,7 +17,8 @@ import pytest
 import torch
 from scipy.optimize import linear_sum_assignment
 
-from tests._triton_eligibility import compiled_device_params, compiled_triton_skip_reason
+import torch_linear_assignment.assignment as assignment_module
+from tests._triton_eligibility import compiled_device_params, compiled_triton_skip_reason, record_solves
 from torch_linear_assignment import batch_linear_assignment, batch_linear_assignment_indices
 
 
@@ -28,6 +29,19 @@ def triton_backend_device(
     """Provide the compiled private backend and one eligible CUDA device."""
     backend = importlib.import_module("torch_linear_assignment._triton")
     return backend, request.param
+
+
+@pytest.fixture
+def kernel_launches(
+    triton_backend_device: tuple[object, torch.device], monkeypatch: pytest.MonkeyPatch
+) -> list[tuple[int, ...]]:
+    """Send every public call to the compiled kernel, small batches included, and log each launch.
+
+    Without this, a batch the routing rule leaves to SciPy would compare SciPy with SciPy.
+    """
+    backend, _ = triton_backend_device
+    monkeypatch.setattr(assignment_module, "_prefers_host", lambda *_: False)
+    return record_solves(monkeypatch, backend, "_solve")
 
 
 def _scipy_assignment(cost: torch.Tensor) -> torch.Tensor:
@@ -803,6 +817,7 @@ def _long_augmenting_path_cost(num_rows: int = 128) -> torch.Tensor:
 @pytest.mark.parametrize("axes", [pytest.param((0, 1), id="wide"), pytest.param((1, 0), id="tall")])
 def test_batch_linear_assignment_compiled_matches_both_public_views_after_long_augmentation(
     triton_backend_device: tuple[object, torch.device],
+    kernel_launches: list[tuple[int, ...]],
     num_rows: int,
     num_columns: int,
     warps: int,
@@ -821,6 +836,7 @@ def test_batch_linear_assignment_compiled_matches_both_public_views_after_long_a
         assignment = batch_linear_assignment(cuda_cost)
         rows, cols = batch_linear_assignment_indices(cuda_cost)
 
+    assert len(kernel_launches) == 2, "a public call did not launch the Triton kernel"
     assert torch.equal(assignment.cpu(), expected_assignment)
     assert torch.equal(rows.cpu(), expected_rows)
     assert torch.equal(cols.cpu(), expected_cols)
@@ -828,6 +844,7 @@ def test_batch_linear_assignment_compiled_matches_both_public_views_after_long_a
 
 def test_batch_linear_assignment_compiled_rejects_large_infeasible_augmenting_path(
     triton_backend_device: tuple[object, torch.device],
+    kernel_launches: list[tuple[int, ...]],
 ) -> None:
     """Raise on a four-warp search with no free column and a finite edge in every solver row."""
     _, device = triton_backend_device
@@ -837,6 +854,7 @@ def test_batch_linear_assignment_compiled_rejects_large_infeasible_augmenting_pa
 
     with torch.cuda.device(device), pytest.raises(ValueError, match="cost matrix is infeasible"):
         batch_linear_assignment(tall_cost)
+    assert len(kernel_launches) == 1, "the error did not come from the Triton kernel"
 
 
 @pytest.mark.parametrize(
@@ -852,6 +870,7 @@ def test_batch_linear_assignment_compiled_rejects_large_infeasible_augmenting_pa
 )
 def test_public_assignment_rejects_infeasible_items_in_mixed_batch(
     triton_backend_device: tuple[object, torch.device],
+    kernel_launches: list[tuple[int, ...]],
     solve: Callable[[torch.Tensor], torch.Tensor | tuple[torch.Tensor, torch.Tensor]],
     infeasible_slots: tuple[int, ...],
 ) -> None:
@@ -865,6 +884,7 @@ def test_public_assignment_rejects_infeasible_items_in_mixed_batch(
             solve(mixed)
         assignment = batch_linear_assignment(feasible)
         rows, cols = batch_linear_assignment_indices(feasible)
+    assert len(kernel_launches) == 3, "a public call did not launch the Triton kernel"
     expected = torch.arange(3, device=device).expand(5, 3)
     assert torch.equal(assignment, expected)
     assert torch.equal(rows, expected)
@@ -892,13 +912,16 @@ def test_compiled_split_validation_checks_infeasibility_only_in_flag_mode(
     [pytest.param((5, 4, 3), id="tall"), pytest.param((5, 3, 4), id="wide")],
 )
 def test_public_cuda_index_outputs_can_be_modified_independently_for_backward(
-    triton_backend_device: tuple[object, torch.device], shape: tuple[int, int, int]
+    triton_backend_device: tuple[object, torch.device],
+    kernel_launches: list[tuple[int, ...]],
+    shape: tuple[int, int, int],
 ) -> None:
     """Preserve gradients through a saved column index after independently editing the row output."""
     _, device = triton_backend_device
     cost = torch.rand(shape, generator=torch.Generator().manual_seed(21))
     with torch.cuda.device(device):
         rows, cols = batch_linear_assignment_indices(cost.to(device))
+        assert len(kernel_launches) == 1, "the index outputs did not come from the Triton kernel"
         saved_cols = cols.clone()
         scores = cost[:, : min(shape[1:]), :].to(device).requires_grad_()
         gathered = scores.gather(2, cols.unsqueeze(-1))

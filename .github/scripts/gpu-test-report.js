@@ -4,20 +4,22 @@
 // its own result, pytest summary line and log. `_modal-gpu-tests.yml` calls `report`; it lives here
 // rather than inline in the workflow so `gpu-test-report.test.js` can run it without GitHub.
 
-const fs = require('node:fs');
 const path = require('node:path');
 
-const { clip, icon } = require('./gpu-benchmark-report.js');
+const { assembleReport, clip, heading, icon, inlineCode, readTextIfPresent } = require('./gpu-benchmark-report.js');
 const { testedCommitLine } = require('./tested-commit.js');
 
 // GitHub rejects a comment over 65536 characters. The logs share what the headings leave of the
 // budget, and the hard limit is only reached when the headings alone are too long.
 const COMMENT_BUDGET = 60000;
 const COMMENT_HARD_LIMIT = 65000;
-// Room for the `<details>` wrapper and the truncation note around each log.
-const LOG_WRAPPER_CHARS = 250;
 // A leg's job is named `gpu-tests-run (<devices> GPU)`; the caller prefix in front of it is ignored.
 const LEG_JOB_NAME = /gpu-tests-run \((\d+) GPU\)$/;
+// Pytest's last line: comma-separated counts such as `2 failed, 40 passed, 1 warning` or `no tests ran`,
+// then the session time, `12.34s` or `75.10s (0:01:15)`, between `=` rules unless pytest ran with `-q`.
+// Other lines that mention passed or failed tests, such as assertion messages, are not totals.
+const COUNT = String.raw`\d+ [a-z]+(?: [a-z]+)*`;
+const PYTEST_SUMMARY = new RegExp(String.raw`^(?:=+ )?((?:no tests ran|${COUNT}(?:, ${COUNT})*) in \d+(?:\.\d+)?s(?: \([^()]*\))?)(?: =+)?$`);
 const SUMMARY_CHARS = 300;
 
 /** The artifact directory a leg's log is downloaded into. */
@@ -41,32 +43,35 @@ function parseLegResults(jobs) {
 
 /** Read one leg's log without terminal colour codes, or null when the leg produced none. */
 function readLog(file) {
-  if (!fs.existsSync(file)) return null;
   // eslint-disable-next-line no-control-regex
-  return fs.readFileSync(file, 'utf8').replace(/\x1b\[[0-9;]*m/g, '');
+  return readTextIfPresent(file)?.replace(/\x1b\[[0-9;]*m/g, '') ?? null;
 }
 
-/** The last pytest line that counts passed or failed tests, or '' when the log has none. */
+/** The counts and time from pytest's final summary line, without its `=` rules, or '' when the log has none. */
 function summaryLine(output) {
-  const line = output.split('\n').filter(text => text.includes('passed') || text.includes('failed')).pop();
-  return line ? clip(line.trim(), SUMMARY_CHARS) : '';
+  let summary = '';
+  for (const line of output.split('\n')) {
+    const match = PYTEST_SUMMARY.exec(line.trim());
+    if (match) summary = match[1];
+  }
+  return clip(summary, SUMMARY_CHARS);
 }
 
 /** One leg's heading and summary, and its log text when the leg produced one. */
 function buildSection({ devices, result, outputDir }) {
-  const title = legTitle(devices);
-  const heading = result ? `${icon(result)} ${title}` : `❔ ${title} — result unavailable`;
-  let body = `### ${heading}\n\n`;
+  let body = `### ${heading(result, legTitle(devices))}\n\n`;
   const log = readLog(logPath(outputDir, devices));
   if (log === null) {
     return {
       body: `${body}Pytest log unavailable. See the workflow run for details.\n\n`,
-      log: null,
+      text: null,
     };
   }
   const summary = summaryLine(log);
-  if (summary) body += `**Summary:** ${summary}\n\n`;
-  return { body, log };
+  body += summary
+    ? `**Summary:** ${inlineCode(summary)}\n\n`
+    : '**Summary:** the log has no pytest summary line; pytest may not have finished, see the log.\n\n';
+  return { body, text: log };
 }
 
 /**
@@ -79,27 +84,14 @@ function buildReport({ legs, jobResult, legResults = {}, outputDir, runUrl, comm
   const commit = commitLine ? `${commitLine}\n\n` : '';
   const head = `## ${icon(jobResult)} GPU test results\n\n**Job result:** ${icon(jobResult)} \`${jobResult}\`\n\n${commit}`;
   const link = `[Workflow run](${runUrl})`;
-  const sections = legs.map(devices => buildSection({ devices, result: legResults[devices], outputDir }));
-
-  const withLogs = sections.filter(section => section.log !== null);
-  const fixed = head.length + link.length + sections.reduce((sum, section) => sum + section.body.length, 0);
-  const limit = Math.max(0, Math.floor((COMMENT_BUDGET - fixed - withLogs.length * LOG_WRAPPER_CHARS) / (withLogs.length || 1)));
-
-  let body = head;
-  for (const section of sections) {
-    body += section.body;
-    if (section.log === null) continue;
-    body += '<details>\n<summary>Full test output</summary>\n\n```\n';
-    body += section.log.substring(0, limit);
-    if (section.log.length > limit) {
-      body += '\n... truncated, see the workflow artifact for the full log\n';
-    } else if (!section.log.endsWith('\n')) {
-      // The closing fence must start its own line, or the log swallows it.
-      body += '\n';
-    }
-    body += '```\n</details>\n\n';
-  }
-  body += link;
+  const body = assembleReport({
+    head,
+    sections: legs.map(devices => buildSection({ devices, result: legResults[devices], outputDir })),
+    link,
+    budget: COMMENT_BUDGET,
+    summary: 'Full test output',
+    truncatedNote: '... truncated, see the workflow artifact for the full log',
+  });
 
   return body.length <= COMMENT_HARD_LIMIT
     ? body

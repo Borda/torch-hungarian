@@ -1,5 +1,7 @@
 PYTHON ?= python
 BENCHMARK_ARGS ?=
+# Set to 1 to let install-rfdetr run on a platform other than Linux.
+RFDETR_ANY_PLATFORM ?=
 
 .PHONY: help install install-legacy install-dev install-rfdetr check-rfdetr test test-rfdetr benchmark benchmark-evidence benchmark-rfdetr benchmark-wide benchmark-readme validate validate-cpu validate-gpu validate-gpu-multi clean
 
@@ -8,7 +10,8 @@ help:
 	@echo "install-legacy install and verify the exact PyPI 0.0.6 baseline"
 	@echo "install-dev  install plus the test tooling"
 	@echo "install-rfdetr install-dev plus rfdetr, then verify the checkout is imported;"
-	@echo "             its torchvision pin installs torch 2.8.0 over the local build"
+	@echo "             its torchvision pin installs torch 2.8.0 over the local build;"
+	@echo "             Linux only unless RFDETR_ANY_PLATFORM=1 is set"
 	@echo "test         run the unit tests (tests/unittests)"
 	@echo "test-rfdetr  run the RF-DETR integration tests; fails if rfdetr is missing"
 	@echo "benchmark    run SciPy and available GPU benchmark comparisons"
@@ -45,7 +48,16 @@ install-dev: install
 # rfdetr goes in first and the checkout last with --no-deps, so nothing rfdetr
 # pulls in can replace the code under test. The check runs outside the checkout
 # so the working tree cannot satisfy the import by accident.
-install-rfdetr: install-dev
+# The rfdetr and torchvision pins carry no platform markers, and the torchvision
+# pin replaces the local torch build, so only Linux installs them by default.
+# The guard runs before install-dev, so a refused run installs nothing.
+install-rfdetr:
+	@system=$$(uname -s); \
+	if [ "$$system" != "Linux" ] && [ "$(RFDETR_ANY_PLATFORM)" != "1" ]; then \
+		echo "install-rfdetr: this platform is not Linux ($$system). The rfdetr and torchvision pins can replace the local torch build; rerun with RFDETR_ANY_PLATFORM=1 to install them anyway." >&2; \
+		exit 1; \
+	fi
+	$(MAKE) install-dev
 	$(PYTHON) -m pip install "rfdetr==1.12.1" "torchvision==0.23.0"
 	$(PYTHON) -m pip install -e . --no-deps --no-build-isolation
 	$(MAKE) check-rfdetr
@@ -65,6 +77,9 @@ test: install-dev
 test-rfdetr: check-rfdetr
 	$(PYTHON) -m pytest tests/integrations/test_rfdetr.py tests/integrations/test_rfdetr_gpu.py -v
 
+# A current package must run Triton on every row the public call sends to the GPU.
+# Batches it deliberately solves with SciPy on the host, such as a single problem,
+# are recorded as scipy_host_routed, which the triton expectation accepts.
 benchmark:
 	@set -e; \
 	benchmark_dir=$$(mktemp -d); \
@@ -104,7 +119,7 @@ validate-gpu: test
 		echo "GPU lane skipped: no CUDA device visible"; \
 		exit 0; \
 	fi; \
-	echo "GPU validation: AUTHOR-RUN (not hosted CI)"; \
+	echo "GPU validation: local run; hosted Modal GPU tests run on pushes to main and develop, manual dispatch, and the run-gpu-tests label"; \
 	$(PYTHON) -c "import platform, sys; print(f'Python: {sys.version.split()[0]} | platform: {platform.platform()}')"; \
 	$(PYTHON) -c "import importlib.metadata as m, importlib.util as u; print('Triton:', m.version('triton') if u.find_spec('triton') else 'unavailable')"; \
 	$(PYTHON) -c "import torch; p = torch.cuda.get_device_properties(0); print(f'GPU: {p.name} sm_{p.major}{p.minor} | torch {torch.__version__} | cuda {torch.version.cuda}')"

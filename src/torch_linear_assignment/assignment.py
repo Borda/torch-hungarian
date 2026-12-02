@@ -138,6 +138,14 @@ def _uses_triton(cost: torch.Tensor) -> bool:
     return not _prefers_host(*cost.shape)
 
 
+def _has_no_pairs(cost: torch.Tensor) -> bool:
+    """Return whether the cost has nothing to match: no problems, no workers, or no tasks.
+
+    Such a cost has no entries, so it is valid and its result is known without a solve.
+    """
+    return 0 in cost.shape
+
+
 def _solve_on_host(cost: torch.Tensor) -> torch.Tensor:
     """Solve with SciPy on host memory, so any non-CPU device, such as CUDA, MPS or XPU, is copied first."""
     if cost.device.type != "cpu":
@@ -167,6 +175,11 @@ def batch_linear_assignment(cost: torch.Tensor) -> torch.Tensor:
     _check_cost(cost)
     if _uses_triton(cost):
         return batch_linear_assignment_cuda(cost)
+
+    if _has_no_pairs(cost):
+        # Every worker stays unassigned; skip the per-problem SciPy loop and the host round trip.
+        batch_size, workers, _ = cost.shape
+        return torch.full((batch_size, workers), -1, dtype=torch.long, device=cost.device)
 
     # SciPy works on host memory, so any other device, such as MPS or XPU, is solved on the host
     # and the assignment is returned on the input's device.
@@ -216,12 +229,13 @@ def batch_linear_assignment_indices(
         backend = _require_triton_backend()
         return _run_on_cost_device(cost, lambda: backend.batch_linear_assignment_indices(cost, validation=validate))
 
-    batch_size, workers, tasks = cost.shape
-    assignment = _solve_on_host(cost)
-    if batch_size == 0 or workers == 0 or tasks == 0:
+    if _has_no_pairs(cost):
+        # Return the empty pairs directly: solving first would build a (B, W) assignment and make one
+        # SciPy call per problem, which a large batch with no tasks cannot afford.
+        batch_size, workers, tasks = cost.shape
         rows = torch.zeros((batch_size, min(workers, tasks)), dtype=torch.long, device=cost.device)
         return rows, rows.clone()
-    rows, cols = assignment_to_indices(assignment)
+    rows, cols = assignment_to_indices(_solve_on_host(cost))
     return rows.to(cost.device), cols.to(cost.device)
 
 

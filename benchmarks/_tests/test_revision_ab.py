@@ -3,6 +3,7 @@
 import importlib.util
 import json
 import os
+import statistics
 import subprocess
 import sys
 from pathlib import Path
@@ -48,7 +49,7 @@ def _record(
             "included": ["solver execution"],
             "excluded": ["input generation"],
         },
-        "timing": {"warm_ms": {"warmup": 3, "n": 10, "timer": "wall_clock_plus_cuda_sync"}},
+        "timing": {"warm_ms": {"warmup": 3, "n": 10, "timer": "wall_clock_plus_cuda_sync", "median": median}},
         "process_isolated": True,
         "implementation": "triton",
         "parity": {"exact": True},
@@ -65,11 +66,20 @@ def _record(
         "process_statistics": {
             "status": "measured",
             "rounds": list(range(ROUNDS)),
-            "warm_median_ms": {"median": median},
+            "warm_median_ms": {"median": median, "samples": [median] * ROUNDS},
         },
     }
     record.update(changes)
     return record
+
+
+def _rounds_of(repo: Path, shape: tuple[int, int, int], medians: list[float], revision: str = REFERENCE) -> list[dict]:
+    """Build every round of one shape the way the benchmark does: each row repeats the shape's aggregate."""
+    rows = [_record(repo, revision, shape, round_, median) for round_, median in enumerate(medians)]
+    aggregate = {"median": statistics.median(medians), "samples": list(medians)}
+    for row in rows:
+        row["process_statistics"]["warm_median_ms"] = dict(aggregate)
+    return rows
 
 
 def _write(path: Path, records: list[dict]) -> Path:
@@ -270,7 +280,33 @@ def test_parse_arguments_requires_full_commits() -> None:
     with pytest.raises(SystemExit):
         ab.parse_arguments(["--reference=abc1234", f"--candidate={CANDIDATE}"])
     arguments = ab.parse_arguments([f"--reference={REFERENCE}", f"--candidate={CANDIDATE}"])
-    assert arguments.process_rounds == 3 and arguments.presets == "rfdetr,wide"
+    assert arguments.process_rounds == 3 and arguments.presets == ("rfdetr", "wide")
+
+
+def test_parse_arguments_selects_one_gated_preset() -> None:
+    """A run may compare a subset of the gated presets."""
+    arguments = ab.parse_arguments([f"--reference={REFERENCE}", f"--candidate={CANDIDATE}", "--presets=wide"])
+    assert arguments.presets == ("wide",)
+
+
+@pytest.mark.parametrize(
+    "presets",
+    [
+        pytest.param("readme", id="no-fixed-workload"),
+        pytest.param("rfdetr,readme", id="one-of-two-unsupported"),
+        pytest.param("", id="empty"),
+        pytest.param(",", id="only-separators"),
+        pytest.param("wide,wide", id="repeated"),
+    ],
+)
+def test_parse_arguments_rejects_presets_that_cannot_reach_a_verdict(
+    presets: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A preset without a fixed workload would always end INCOMPLETE, so the command line refuses it up front."""
+    with pytest.raises(SystemExit) as raised:
+        ab.parse_arguments([f"--reference={REFERENCE}", f"--candidate={CANDIDATE}", f"--presets={presets}"])
+    assert raised.value.code == 2
+    assert "--presets" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
@@ -396,23 +432,169 @@ def test_incompatible_historical_layout_fails_before_measurement(checkout, tmp_p
     checkout.assert_called_once()
 
 
-def test_historical_measurement_scope_matches_validation_annotations(tmp_path: Path) -> None:
-    """New validation labels fit the historical full public-call timing boundary."""
-    shape = (52, 300, 1)
-    historical = _record(tmp_path, REFERENCE, shape, 0)
-    scope = historical["measurement_scope"]
-    annotated = {
-        **scope,
-        "included": [*scope["included"], "in-kernel validation", "checked-mode validation outside the kernel"],
+#: The public-call scope every compatible benchmark revision writes on CUDA, before its validation labels.
+_PUBLIC_CALL_INCLUDED = (
+    "backend adapter invocation",
+    "solver workspace allocation",
+    "solver execution",
+    "result construction and conversion",
+    "CUDA completion synchronization",
+)
+_PUBLIC_CALL_EXCLUDED = (
+    "benchmark and backend imports",
+    "input generation",
+    "SciPy oracle construction",
+    "post-timing parity diagnostics",
+    "CUDA context creation",
+    "host-to-device input transfer",
+)
+_HISTORICAL_LABELS = ("solver validation",)
+_CURRENT_FULL_LABELS = ("in-kernel validation", "checked-mode validation outside the kernel")
+
+
+def _scope(*validation_labels: str) -> dict:
+    """A public-call measurement scope carrying the given validation labels, as the benchmark appends them."""
+    return {
+        "kind": "device_resident_solver_latency",
+        "included": [*_PUBLIC_CALL_INCLUDED, *validation_labels],
+        "excluded": list(_PUBLIC_CALL_EXCLUDED),
     }
-    earlier = ab.measurement_protocols([historical])
-    current = ab.measurement_protocols([_record(tmp_path, CANDIDATE, shape, 0, measurement_scope=annotated)])
-    different = ab.measurement_protocols(
-        [_record(tmp_path, CANDIDATE, shape, 0, measurement_scope={**annotated, "excluded": []})]
-    )
-    ab.check_matching_protocols(earlier, current, "rfdetr", "candidate")
+
+
+def _protocols(repo: Path, revision: str, scope: dict, validation_mode: str = "full") -> dict:
+    """The comparable protocol of one record with the given scope."""
+    record = _record(repo, revision, (52, 300, 1), 0, measurement_scope=scope, validation_mode=validation_mode)
+    return ab.measurement_protocols([record])
+
+
+@pytest.mark.parametrize(
+    ("validation_mode", "current_labels"),
+    [
+        pytest.param("full", _CURRENT_FULL_LABELS, id="full"),
+        pytest.param("off", ("in-kernel validation",), id="off"),
+    ],
+)
+def test_reference_from_an_older_benchmark_matches_the_current_scope_labels(
+    tmp_path: Path, validation_mode: str, current_labels: tuple[str, ...]
+) -> None:
+    """An older benchmark's one validation label names the same full public call as the current labels."""
+    historical = _protocols(tmp_path, REFERENCE, _scope(*_HISTORICAL_LABELS), validation_mode)
+    current = _protocols(tmp_path, CANDIDATE, _scope(*current_labels), validation_mode)
+    ab.check_matching_protocols(historical, current, "rfdetr", "candidate")
+    ab.check_matching_protocols(current, historical, "rfdetr", "reference repeat")
+
+
+@pytest.mark.parametrize(
+    "candidate_scope",
+    [
+        pytest.param(_scope(), id="no-validation-label"),
+        pytest.param(_scope("in-kernel validation"), id="checked-mode-label-missing"),
+        pytest.param(_scope(*_CURRENT_FULL_LABELS, "host readback"), id="unknown-extra-label"),
+        pytest.param(_scope(*_HISTORICAL_LABELS, *_CURRENT_FULL_LABELS), id="both-generations"),
+        pytest.param({**_scope(*_CURRENT_FULL_LABELS), "excluded": []}, id="different-exclusions"),
+        pytest.param({**_scope(*_CURRENT_FULL_LABELS), "kind": "cpu_solver_latency"}, id="different-kind"),
+    ],
+)
+def test_scope_translation_still_rejects_a_different_protocol(tmp_path: Path, candidate_scope: dict) -> None:
+    """Only the known historical label is translated; any other scope difference keeps the passes apart."""
+    historical = _protocols(tmp_path, REFERENCE, _scope(*_HISTORICAL_LABELS))
     with pytest.raises(ValueError, match="measurement_scope"):
-        ab.check_matching_protocols(earlier, different, "rfdetr", "candidate")
+        ab.check_matching_protocols(historical, _protocols(tmp_path, CANDIDATE, candidate_scope), "rfdetr", "candidate")
+
+
+def test_validated_records_takes_each_median_from_the_rounds_in_any_row_order(tmp_path: Path) -> None:
+    """A shape's median is the median of its rounds, whichever row comes last in the file."""
+    repo = tmp_path.resolve()
+    records = _rounds_of(repo, (52, 300, 1), [3.0, 1.0, 2.0]) + _rounds_of(repo, (52, 300, 2), [4.0, 5.0, 4.0])
+    validated = ab.validated_records(_write(tmp_path / "ok.jsonl", records), REFERENCE, repo, ROUNDS)
+    assert ab.warm_medians(validated) == {(52, 300, 1): 2.0, (52, 300, 2): 4.0}
+    assert ab.warm_medians(list(reversed(validated))) == ab.warm_medians(validated)
+
+
+def test_validated_records_tolerates_float_rounding_in_the_aggregate(tmp_path: Path) -> None:
+    """The aggregate is compared with a tight relative tolerance, not bit for bit."""
+    repo = tmp_path.resolve()
+    records = _rounds_of(repo, (52, 300, 1), [3.0, 1.0, 2.0])
+    for row in records:
+        row["process_statistics"]["warm_median_ms"]["median"] = 2.0 * (1 + 1e-12)
+    assert len(ab.validated_records(_write(tmp_path / "ok.jsonl", records), REFERENCE, repo, ROUNDS)) == ROUNDS
+
+
+@pytest.mark.parametrize(
+    "corrupt",
+    [
+        pytest.param(lambda rows: rows[-1]["process_statistics"]["warm_median_ms"].update(median=0.5), id="last-row"),
+        pytest.param(lambda rows: rows[0]["process_statistics"]["warm_median_ms"].update(median=0.5), id="first-row"),
+        pytest.param(
+            lambda rows: rows[0]["process_statistics"]["warm_median_ms"].update(samples=[1.0, 2.0, 9.0]),
+            id="samples",
+        ),
+        pytest.param(lambda rows: rows[0]["process_statistics"]["warm_median_ms"].pop("samples"), id="no-samples"),
+        pytest.param(lambda rows: rows[1]["timing"]["warm_ms"].update(median=9.0), id="round-median"),
+        pytest.param(lambda rows: rows[1]["timing"]["warm_ms"].update(median=float("inf")), id="infinite-round"),
+    ],
+)
+def test_validated_records_rejects_an_aggregate_that_contradicts_its_rounds(tmp_path: Path, corrupt) -> None:
+    """Each row's aggregate must be the median of its shape's rounds, so no single row can decide the verdict."""
+    repo = tmp_path.resolve()
+    records = _rounds_of(repo, (52, 300, 1), [3.0, 1.0, 2.0])
+    corrupt(records)
+    with pytest.raises(ValueError, match="per-round warm medians|round median"):
+        ab.validated_records(_write(tmp_path / "bad.jsonl", records), REFERENCE, repo, ROUNDS)
+
+
+def _fake_session(monkeypatch: pytest.MonkeyPatch, candidate: dict[str, dict[tuple[int, int, int], float]]) -> None:
+    """Replace the clone, the preflight and every benchmark pass with in-process records.
+
+    The reference and its repeat measure each preset's whole workload at 1 ms; the candidate measures the
+    shapes and medians in ``candidate`` for each preset.
+    """
+    monkeypatch.setattr(ab.subprocess, "run", lambda command, **kwargs: subprocess.CompletedProcess(command, 0))
+    monkeypatch.setattr(ab, "check_benchmark_compatibility", lambda repo, run, presets: None)
+
+    def run_preset(repo: Path, run: object, preset: str, rounds: int, output: Path) -> None:
+        shapes = candidate[preset] if run.revision == CANDIDATE else dict.fromkeys(ab.PRESET_SHAPES[preset], 1.0)
+        rows = [
+            row
+            for shape, ms in shapes.items()
+            for row in _rounds_of(repo.resolve(), shape, [ms] * rounds, run.revision)
+        ]
+        _write(output, rows)
+
+    monkeypatch.setattr(ab, "run_preset", run_preset)
+
+
+def _main(tmp_path: Path, presets: str) -> int:
+    """Run the whole comparison on the faked session and return its exit code."""
+    return ab.main(
+        [f"--reference={REFERENCE}", f"--candidate={CANDIDATE}", f"--presets={presets}", f"--output-dir={tmp_path}"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("ratio", "verdict"), [pytest.param(0.5, "PASS", id="pass"), pytest.param(2.0, "FAIL", id="fail")]
+)
+def test_main_keeps_a_measured_verdict_successful(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ratio: float, verdict: str
+) -> None:
+    """A FAIL is a measured result like a PASS, so neither fails the run."""
+    _fake_session(monkeypatch, {"wide": dict.fromkeys(ab.PRESET_SHAPES["wide"], ratio)})
+    assert _main(tmp_path, "wide") == 0
+    assert f"{verdict}: wide" in (tmp_path / "benchmark-ab.txt").read_text()
+
+
+def test_main_fails_an_incomplete_comparison_after_writing_every_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Missing coverage on one preset fails the run, and the other preset's verdict is still written."""
+    partial_wide = dict.fromkeys(sorted(ab.PRESET_SHAPES["wide"])[:-1], 0.5)
+    _fake_session(monkeypatch, {"rfdetr": dict.fromkeys(ab.PRESET_SHAPES["rfdetr"], 0.5), "wide": partial_wide})
+    code = _main(tmp_path, "rfdetr,wide")
+    assert code != 0
+    assert code == ab.INCOMPLETE_EXIT_CODE
+    summary = (tmp_path / "benchmark-ab.txt").read_text()
+    assert "PASS: rfdetr" in summary and "INCOMPLETE: wide" in summary
+    assert "INCOMPLETE: no verdict for wide (candidate)" in capsys.readouterr().err
 
 
 @patch.object(ab.subprocess, "run", autospec=True)

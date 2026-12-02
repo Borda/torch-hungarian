@@ -5,7 +5,11 @@ import contextlib
 import hashlib
 import importlib.util
 import json
+import os
+import shutil
+import subprocess
 import sys
+import weakref
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
@@ -192,20 +196,35 @@ def test_discoverable_triton_module_does_not_mislabel_scipy_fallback(
 
 
 @pytest.mark.parametrize(
-    ("batch", "expected"),
+    ("batch", "triton_usable", "expected"),
     [
-        pytest.param(1, "scipy_fallback", id="host-routed"),
-        pytest.param(16, "triton", id="triton-routed"),
+        pytest.param(1, True, "scipy_host_routed", id="host-routed"),
+        pytest.param(16, True, "triton", id="triton-routed"),
+        pytest.param(16, False, "scipy_fallback", id="triton-unusable"),
     ],
 )
-def test_public_cuda_attribution_follows_shape_dispatch(monkeypatch, batch, expected):
-    """Distinguish host routing from kernel execution even when Triton is loaded."""
-    monkeypatch.setattr(assignment_module, "_cuda_uses_triton", lambda _cost: True)
+def test_public_cuda_attribution_follows_shape_dispatch(monkeypatch, batch, triton_usable, expected):
+    """Tell deliberate host routing from kernel execution and from the fallback even when Triton is loaded."""
+    monkeypatch.setattr(assignment_module, "_cuda_uses_triton", lambda _cost: triton_usable)
+    monkeypatch.setattr(assignment_module, "_warn_cuda_fallback", lambda: None)
     module = ModuleType("torch_linear_assignment._triton")
     monkeypatch.setitem(sys.modules, module.__name__, module)
     cost = SimpleNamespace(is_cuda=True, shape=(batch, 300, 300), device=torch.device("cuda:0"))
 
     assert benchmark._backend_implementation("public_cuda", cost) == expected
+
+
+def test_public_cuda_attribution_without_a_usability_probe_reports_the_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A release that cannot say whether Triton was usable never earns the host-routed label."""
+    monkeypatch.setattr(assignment_module, "_uses_triton", lambda _cost: False)
+    monkeypatch.delattr(assignment_module, "_cuda_uses_triton")
+    module = ModuleType("torch_linear_assignment._triton")
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    cost = SimpleNamespace(is_cuda=True, shape=(1, 300, 300), device=torch.device("cuda:0"))
+
+    assert benchmark._backend_implementation("public_cuda", cost) == "scipy_fallback"
 
 
 def test_loaded_implementation_metadata_hashes_the_executed_module(tmp_path: Path) -> None:
@@ -232,18 +251,24 @@ def test_attach_cpu_speedups_pairs_measured_public_cuda_with_scipy() -> None:
     records = [
         {
             "backend": "scipy",
+            "implementation": "scipy",
             "status": "measured",
             "shape": {"batch": 16, "workers": 300, "tasks": 600},
             "input_dtype": "float32",
             "seed": 32,
+            "input_sha256": "same-input",
+            "process_statistics": {"status": "measured"},
             "timing": {"cold_first_call_ms": 20.0, "warm_ms": {"median": 10.0, "p95": 12.0}},
         },
         {
             "backend": "public_cuda",
+            "implementation": "triton",
             "status": "measured",
             "shape": {"batch": 16, "workers": 300, "tasks": 600},
             "input_dtype": "float32",
             "seed": 32,
+            "input_sha256": "same-input",
+            "process_statistics": {"status": "measured"},
             "timing": {"cold_first_call_ms": 5.0, "warm_ms": {"median": 2.0, "p95": 3.0}},
         },
     ]
@@ -255,6 +280,76 @@ def test_attach_cpu_speedups_pairs_measured_public_cuda_with_scipy() -> None:
         "warm_median": 5.0,
         "warm_p95": 4.0,
     }
+    assert "speedup_withheld" not in records[1]
+
+
+@pytest.mark.parametrize(
+    ("gpu_change", "reason"),
+    [
+        pytest.param({"implementation": "scipy_fallback"}, "ran scipy_fallback", id="scipy-fallback"),
+        pytest.param({"implementation": "scipy_host_routed"}, "ran scipy_host_routed", id="host-routed"),
+        pytest.param({"input_sha256": "other-input"}, "input digest", id="different-input"),
+        pytest.param({"input_sha256": None}, "input digest", id="missing-digest"),
+    ],
+)
+def test_attach_cpu_speedups_withholds_rows_without_comparable_gpu_work(
+    gpu_change: dict[str, Any], reason: str
+) -> None:
+    """A row that solved on the host, or solved another input, records why it has no speedup."""
+    gpu = {**_round_record("public_cuda", 0, 2.0), **gpu_change}
+    records = [_round_record("scipy", 0, 10.0), gpu]
+
+    benchmark._attach_cpu_speedups(records)
+
+    assert "speedup_vs_scipy_cpu" not in gpu
+    assert reason in gpu["speedup_withheld"]
+
+
+def _rounds_without_statistics(*rounds: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return round records as the workers write them, before the rounds are aggregated."""
+    return [{key: value for key, value in record.items() if key != "process_statistics"} for record in rounds]
+
+
+@pytest.mark.parametrize("failed_lane", ["public_cuda", "scipy"])
+def test_raw_records_get_no_speedup_when_a_lane_lost_a_process_round(failed_lane: str) -> None:
+    """A round that timed out in either lane leaves the measured rounds of that lane without a speedup."""
+    rounds = {
+        backend: [_round_record(backend, 0, 2.0 if backend == "public_cuda" else 10.0)]
+        for backend in ("scipy", "public_cuda")
+    }
+    for backend, measured in rounds.items():
+        measured.append(
+            _unmeasured_round(backend, 1, "worker_timeout")
+            if backend == failed_lane
+            else _round_record(backend, 1, 2.0 if backend == "public_cuda" else 10.0)
+        )
+    records = _rounds_without_statistics(*rounds["scipy"], *rounds["public_cuda"])
+
+    benchmark._attach_process_statistics(records, 2)
+    benchmark._attach_cpu_speedups(records)
+
+    measured_gpu = [r for r in records if r["backend"] == "public_cuda" and r["status"] == "measured"]
+    assert measured_gpu
+    assert all("speedup_vs_scipy_cpu" not in record for record in measured_gpu)
+    # The round that lost its SciPy partner has nothing to pair with, so only the paired round names the reason.
+    assert any("did not complete every process round" in record.get("speedup_withheld", "") for record in measured_gpu)
+
+
+def test_raw_records_keep_the_speedup_when_every_process_round_completed() -> None:
+    """Complete rounds in both lanes still carry the speedup of each round."""
+    records = _rounds_without_statistics(
+        _round_record("scipy", 0, 10.0),
+        _round_record("scipy", 1, 10.0),
+        _round_record("public_cuda", 0, 2.0),
+        _round_record("public_cuda", 1, 2.0),
+    )
+
+    benchmark._attach_process_statistics(records, 2)
+    benchmark._attach_cpu_speedups(records)
+
+    gpu = [record for record in records if record["backend"] == "public_cuda"]
+    assert [record["speedup_vs_scipy_cpu"]["warm_median"] for record in gpu] == [5.0, 5.0]
+    assert all("speedup_withheld" not in record for record in gpu)
 
 
 def test_format_table_keeps_cold_time_and_paired_warm_speedup_visible() -> None:
@@ -675,6 +770,41 @@ def test_kernel_timing_keeps_input_preparation_outside_the_event_window(monkeypa
     assert failure == {"status": "parity_failed", "result_call": "kernel_timed:0"}
 
 
+def test_kernel_timing_releases_each_launch_workspace_before_the_next(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The solver returns views of its whole workspace, so keeping one across launches doubles the peak."""
+    expected = torch.tensor([[1, 0]])
+    returned: list[weakref.ref[torch.Tensor]] = []
+    launches = 0
+
+    def solve(_cost: object, validation: str) -> tuple[torch.Tensor, torch.Tensor]:
+        """Fail if any earlier launch's outputs are still referenced when the next one allocates."""
+        nonlocal launches
+        assert validation == "off"
+        assert all(reference() is None for reference in returned), "an earlier launch's workspace is still alive"
+        launches += 1
+        outputs = (expected.clone(), expected.clone())
+        returned.extend(weakref.ref(output) for output in outputs)
+        return outputs
+
+    backend = ModuleType("torch_linear_assignment._triton")
+    backend._solve = solve  # type: ignore[attr-defined]
+    cost = SimpleNamespace(is_cuda=True, device=torch.device("cuda:0"), dtype=torch.float32, shape=(1, 2, 2))
+    cost.numel = lambda: 4
+    cost.to = lambda _dtype: cost
+    cost.contiguous = lambda: cost
+    event = SimpleNamespace(record=lambda: None, synchronize=lambda: None, elapsed_time=lambda _end: 1.5)
+    monkeypatch.setitem(sys.modules, "torch_linear_assignment._triton", backend)
+    monkeypatch.setattr(torch.cuda, "Event", lambda **_options: event)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda _device: None)
+    monkeypatch.setattr(torch.cuda, "device", lambda _device: contextlib.nullcontext())
+
+    timing = benchmark._kernel_event_timing(cost, "triton", repetitions=3, expected=expected)  # type: ignore[arg-type]
+
+    assert launches == 4
+    assert timing["status"] == "measured"
+    assert timing["samples"] == [1.5, 1.5, 1.5]
+
+
 def test_format_table_shows_kernel_only_time_beside_the_public_call() -> None:
     """Prevent kernel-only evidence from staying hidden in the JSONL record."""
     table = benchmark._format_table(
@@ -713,18 +843,22 @@ def test_format_table_tells_the_public_call_from_the_private_triton_lane(
 
 
 def _round_record(backend: str, process_round: int, warm: float, *, exact: bool = True) -> dict[str, Any]:
-    """Build one measured fresh-process round of the batch-2, 3 x 4 case."""
+    """Build one measured fresh-process round of the batch-2, 3 x 4 case, with complete round evidence."""
     implementation = "triton" if backend != "scipy" else "scipy"
     return {
+        "record_type": "case",
         "run_label": "current",
         "backend": backend,
         "implementation": implementation,
         "validation_mode": "full",
         "input_dtype": "float32",
         "seed": 320,
+        "input_sha256": "same-input",
         "shape": {"batch": 2, "workers": 3, "tasks": 4},
         "status": "measured",
         "process_round": process_round,
+        "process_isolated": True,
+        "process_statistics": {"status": "measured"},
         "timing": {
             "cold_first_call_ms": 100.0 + process_round,
             "warm_ms": {"median": warm, "p95": warm + process_round},
@@ -732,6 +866,20 @@ def _round_record(backend: str, process_round: int, warm: float, *, exact: bool 
         },
         "parity": {"exact": exact},
     }
+
+
+def _unmeasured_round(backend: str, process_round: int, status: str) -> dict[str, Any]:
+    """Build the status row a failed or timed-out worker leaves for one round of the batch-2 case."""
+    record = _round_record(backend, process_round, 0.0)
+    for name in ("implementation", "input_sha256", "process_statistics", "timing", "parity"):
+        del record[name]
+    return {**record, "status": status}
+
+
+def _speedup_cell(table: str, row_index: int) -> str:
+    """Return the CPU/GPU column's cell of one table row, read from the header's column position."""
+    header, *rows = table.splitlines()
+    return rows[row_index][header.index("CPU/GPU warm") :].split()[0]
 
 
 def test_summarize_rounds_prints_one_row_of_medians_per_case() -> None:
@@ -815,6 +963,72 @@ def test_summarize_rounds_marks_a_worker_failure_as_unknown_parity() -> None:
 
     assert gpu["parity"]["exact"] is None
     assert "speedup_vs_scipy_cpu" not in gpu
+
+
+@pytest.mark.parametrize(
+    ("gpu_change", "changed_rounds", "reason"),
+    [
+        pytest.param({"implementation": "scipy_fallback"}, (0, 1), "ran scipy_fallback", id="scipy-fallback"),
+        pytest.param({"implementation": "scipy_host_routed"}, (0, 1), "ran scipy_host_routed", id="host-routed"),
+        pytest.param({"input_sha256": "other-input"}, (1,), "input digest", id="mismatched-round-digest"),
+        pytest.param({"process_statistics": {"status": "incomplete"}}, (0, 1), "incomplete", id="incomplete-rounds"),
+    ],
+)
+def test_summary_withholds_the_speedup_of_a_row_without_comparable_gpu_evidence(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    gpu_change: dict[str, Any],
+    changed_rounds: tuple[int, ...],
+    reason: str,
+) -> None:
+    """A SciPy-run public call, another input, or missing rounds print a marker and a reason, never a ratio."""
+    records = [
+        *(_round_record("scipy", index, 10.0) for index in range(2)),
+        *(
+            {**_round_record("public_cuda", index, 2.0), **(gpu_change if index in changed_rounds else {})}
+            for index in range(2)
+        ),
+    ]
+
+    _, gpu = benchmark._summarize_rounds(records)
+    benchmark._print_summary(records, tmp_path / "results.jsonl")
+
+    assert "speedup_vs_scipy_cpu" not in gpu
+    assert reason in gpu["speedup_withheld"]
+    printed = capsys.readouterr().out
+    assert _speedup_cell(printed.split("\n\n")[0], 1) == "withheld"
+    assert "CPU/GPU speedup withheld:" in printed
+    assert reason in printed
+
+
+def test_summary_leaves_the_speedup_blank_without_a_scipy_lane() -> None:
+    """A run that never asked for SciPy has nothing to compare, so it shows no withheld marker."""
+    (gpu,) = benchmark._summarize_rounds([_round_record("public_cuda", index, 2.0) for index in range(2)])
+
+    assert "speedup_withheld" not in gpu
+    assert _speedup_cell(benchmark._format_table([gpu]), 0) == "-"
+
+
+@pytest.mark.parametrize(
+    "incomplete_round",
+    [
+        pytest.param(_unmeasured_round("scipy", 1, "worker_timeout"), id="timed-out-round"),
+        pytest.param(None, id="incomplete-process-statistics"),
+    ],
+)
+def test_summary_never_claims_scipy_parity_without_every_round(incomplete_round: dict[str, Any] | None) -> None:
+    """A SciPy row whose rounds did not all complete cannot print an exact-parity claim."""
+    measured = [_round_record("scipy", 0, 10.0), _round_record("scipy", 2, 12.0)]
+    if incomplete_round is None:
+        for record in measured:
+            record["process_statistics"] = {"status": "incomplete"}
+    records = [*measured, *([incomplete_round] if incomplete_round else [])]
+
+    scipy_row = benchmark._summarize_rounds(records)[0]
+
+    assert scipy_row["parity"]["exact"] is None
+    parity_column = benchmark._format_table([scipy_row]).splitlines()
+    assert parity_column[1][parity_column[0].index("exact parity") :].split()[0] == "-"
 
 
 def test_process_statistics_require_every_fresh_process_round() -> None:
@@ -1398,6 +1612,152 @@ def test_identity_expectations_validate_package_and_executed_backend() -> None:
     ]
 
 
+def test_triton_expectation_accepts_rows_the_public_call_routes_to_the_host() -> None:
+    """A small batch solved on the host by design satisfies a Triton expectation; the fallback never does."""
+    expect_triton = argparse.Namespace(expect_package_version=None, expect_implementation="triton")
+    expect_legacy = argparse.Namespace(expect_package_version=None, expect_implementation="legacy_cuda")
+    kernel = _round_record("public_cuda", 0, 2.0)
+    host_routed = {**kernel, "implementation": "scipy_host_routed"}
+    fallback = {**kernel, "implementation": "scipy_fallback"}
+
+    assert benchmark._identity_failures([host_routed], expect_triton) == []
+    assert benchmark._identity_failures([host_routed, kernel], expect_triton) == []
+    assert benchmark._identity_failures([host_routed, fallback], expect_triton) == [
+        "expected implementation triton, observed ['scipy_fallback']"
+    ]
+    assert benchmark._identity_failures([host_routed], expect_legacy) == [
+        "expected implementation legacy_cuda, observed ['scipy_host_routed']"
+    ]
+    assert benchmark._identity_failures([], expect_triton) == ["expected implementation triton, observed []"]
+
+
+@pytest.mark.parametrize(
+    ("implementation", "complete"),
+    [
+        pytest.param("triton", True, id="kernel"),
+        pytest.param("scipy_host_routed", True, id="host-routed"),
+        pytest.param("scipy_fallback", False, id="scipy-fallback"),
+    ],
+)
+def test_case_is_complete_accepts_deliberate_host_routing_but_not_the_fallback(
+    implementation: str, complete: bool
+) -> None:
+    """The package's own small-batch route is complete evidence of the public call; missing Triton is not."""
+    record = {
+        **_round_record("public_cuda", 0, 2.0),
+        "implementation": implementation,
+        "acceptance_eligible": implementation == "triton",
+    }
+
+    assert benchmark._case_is_complete(record) is complete
+
+
+def _main_arguments(output: Path, **overrides: Any) -> argparse.Namespace:
+    """Build a one-round run of the batch-2, 3 x 4 case for driving ``main`` with faked workers."""
+    options: dict[str, Any] = {
+        "backends": ["scipy", "public_cuda"],
+        "workers": 3,
+        "tasks": [4],
+        "batches": [2],
+        "dtypes": ["float32"],
+        "validation_modes": ["full"],
+        "seed": 320,
+        "warmup": 0,
+        "repetitions": 1,
+        "output": output,
+        "process_rounds": 1,
+        "backend_order": "forward",
+        "allow_incomplete": False,
+        "expect_package_version": None,
+        "expect_implementation": None,
+        "label": "current",
+        "worker_case": None,
+    }
+    return argparse.Namespace(**{**options, **overrides})
+
+
+def _fake_main_environment(monkeypatch: pytest.MonkeyPatch, public_cuda_record: dict[str, Any]) -> None:
+    """Pretend an L4 is visible and answer every worker with a SciPy round or the given public-call record."""
+    _visible_gpu(monkeypatch, (8, 9), "NVIDIA L4")
+    monkeypatch.setattr(benchmark, "_run_metadata", dict)
+    monkeypatch.setattr(benchmark, "_nvidia_smi_metadata", dict)
+    monkeypatch.setattr(
+        benchmark,
+        "_isolated_case_record",
+        lambda specification: (
+            {**_round_record("scipy", 0, 10.0), "acceptance_eligible": False}
+            if specification["backend"] == "scipy"
+            else dict(public_cuda_record)
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("implementation", "outcome", "statuses"),
+    [
+        pytest.param("scipy_host_routed", contextlib.nullcontext(), ["measured", "measured"], id="host-routed"),
+        pytest.param(
+            "scipy_fallback",
+            pytest.raises(SystemExit, match="1"),
+            ["measured", "measured", "identity_failed"],
+            id="scipy-fallback",
+        ),
+    ],
+)
+def test_main_accepts_a_triton_expectation_for_batches_routed_to_the_host(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    implementation: str,
+    outcome: contextlib.AbstractContextManager[Any],
+    statuses: list[str],
+) -> None:
+    """``make benchmark`` expects Triton, so a small-batch run must pass while a real fallback still fails."""
+    output = tmp_path / "results.jsonl"
+    monkeypatch.setattr(benchmark, "_arguments", lambda: _main_arguments(output, expect_implementation="triton"))
+    public_cuda = {**_round_record("public_cuda", 0, 12.0), "implementation": implementation}
+    _fake_main_environment(monkeypatch, {**public_cuda, "acceptance_eligible": False})
+
+    with outcome:
+        benchmark.main()
+
+    assert [json.loads(line)["status"] for line in output.read_text().splitlines()] == statuses
+    printed = capsys.readouterr().out
+    assert f"public_cuda/{implementation}" in printed
+    assert "withheld" in printed
+
+
+@pytest.mark.parametrize(
+    "failed_case",
+    [
+        pytest.param({"status": "parity_failed", "parity": {"exact": False}}, id="measurement-worker"),
+        pytest.param(
+            {"status": "worker_failed", "priming_status": "parity_failed", "parity": {"exact": False}},
+            id="priming-worker",
+        ),
+    ],
+)
+def test_allow_incomplete_never_waives_a_parity_failure(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    failed_case: dict[str, Any],
+) -> None:
+    """A diagnostic run may tolerate missing rows, but a wrong assignment always fails the command."""
+    output = tmp_path / "results.jsonl"
+    monkeypatch.setattr(benchmark, "_arguments", lambda: _main_arguments(output, allow_incomplete=True))
+    failed = {**_unmeasured_round("public_cuda", 0, failed_case["status"]), **failed_case}
+    _fake_main_environment(monkeypatch, {**failed, "acceptance_eligible": False})
+
+    with pytest.raises(SystemExit, match="1"):
+        benchmark.main()
+
+    written = [json.loads(line) for line in output.read_text().splitlines()]
+    assert [record["status"] for record in written] == ["measured", failed_case["status"]]
+    assert {record["acceptance_exclusion"] for record in written} == {"diagnostic_allow_incomplete"}
+    assert "--allow-incomplete does not waive" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize(
     ("failure_call", "expected_result_call"),
     [
@@ -1914,3 +2274,47 @@ def test_revision_ab_workloads_match_the_benchmark_presets() -> None:
     spec.loader.exec_module(revision_ab)
     for preset, shapes in revision_ab.PRESET_SHAPES.items():
         assert set(benchmark._PRESETS[preset]) == set(shapes), preset
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or shutil.which("make") is None,
+    reason="drives the Makefile through POSIX shell stubs and needs make",
+)
+@pytest.mark.parametrize(
+    ("system", "override", "installs"),
+    [
+        pytest.param("Darwin", None, False, id="macos-refused"),
+        pytest.param("MINGW64_NT-10.0", None, False, id="windows-shell-refused"),
+        pytest.param("Darwin", "1", True, id="macos-explicit-override"),
+        pytest.param("Linux", None, True, id="linux-unchanged"),
+    ],
+)
+def test_install_rfdetr_refuses_other_platforms_before_installing_anything(
+    tmp_path: Path, system: str, override: str | None, installs: bool
+) -> None:
+    """The unmarked rfdetr and torchvision pins can replace a local torch build, so only Linux installs by default."""
+    stubs = tmp_path / "bin"
+    stubs.mkdir()
+    calls = tmp_path / "python-calls.log"
+    (stubs / "uname").write_text(f"#!/bin/sh\necho {system}\n", encoding="utf-8")
+    # The interpreter stub records its arguments and fails, so no real installation can ever run.
+    (stubs / "python-stub").write_text(f'#!/bin/sh\necho "$*" >> "{calls}"\nexit 1\n', encoding="utf-8")
+    for stub in stubs.iterdir():
+        stub.chmod(0o755)
+    inherited = {"MAKEFLAGS", "MFLAGS", "MAKELEVEL", "RFDETR_ANY_PLATFORM"}
+    environment = {name: value for name, value in os.environ.items() if name not in inherited}
+    environment["PATH"] = f"{stubs}{os.pathsep}{environment.get('PATH', '')}"
+    command = ["make", "-C", str(Path(__file__).parents[2]), "install-rfdetr", f"PYTHON={stubs / 'python-stub'}"]
+    if override is not None:
+        command.append(f"RFDETR_ANY_PLATFORM={override}")
+
+    completed = subprocess.run(command, env=environment, capture_output=True, text=True, timeout=60, check=False)
+
+    assert completed.returncode != 0
+    if installs:
+        assert calls.read_text(encoding="utf-8").splitlines()[0] == "-m pip install -e . --no-build-isolation"
+        assert "RFDETR_ANY_PLATFORM=1" not in completed.stderr
+    else:
+        assert not calls.exists()
+        assert f"not Linux ({system})" in completed.stderr
+        assert "RFDETR_ANY_PLATFORM=1" in completed.stderr
