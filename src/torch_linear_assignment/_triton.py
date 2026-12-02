@@ -116,11 +116,8 @@ def _linear_assignment_kernel(
     tl.store(col4row + lane, -1, mask=row_mask)
     tl.store(row4col + lane, -1, mask=column_mask)
     if WRITE_PAIRS:
-        # Pairs a failed solve leaves unwritten still index in range.
         pair_rows = pair_rows + batch_index * NUM_ROWS
         pair_columns = pair_columns + batch_index * NUM_ROWS
-        tl.store(pair_rows + lane, 0, mask=row_mask)
-        tl.store(pair_columns + lane, 0, mask=row_mask)
 
     # Every solver row is assigned once. Sterbenz's lemma guarantees exact subtraction
     # when positive finite costs are within a factor of two of their row minimum.
