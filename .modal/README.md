@@ -4,7 +4,7 @@ Hosted GitHub runners have no GPU, so the compiled Triton tests never execute in
 
 ## Why it is fail-closed
 
-Every test in `tests/unittests/test_triton.py` and `tests/integrations/test_rfdetr_gpu.py` skips itself when the host cannot honestly run a compiled kernel, and the CUDA tests in `tests/unittests/test_assignment.py` do the same. A GPU run that quietly skipped everything would report success while proving nothing, so `test_runner.py` checks eligibility before pytest starts and exits nonzero when the host does not qualify:
+Every test in `tests/unittests/test_triton.py` and `tests/integrations/test_rfdetr_gpu.py` skips itself when the host cannot honestly run a compiled kernel, and the CUDA tests in `tests/unittests/test_assignment.py` do the same. A GPU run that quietly skipped everything would report success while proving nothing, so `runner.py` checks eligibility before pytest starts and exits nonzero when the host does not qualify:
 
 - an available CUDA device on a CUDA-enabled PyTorch build,
 - PyTorch 2.4 or newer,
@@ -50,7 +50,7 @@ For a kernel speedup claim, run the same workloads against both the baseline and
 
 In GitHub Actions, run `readme` by choosing it explicitly on `dispatch_gpu-benchmarks.yml` and setting `gpu` to the desired model, such as `H100`. You can also run it directly on Modal with `MODAL_GPU=H100 modal run .modal/runner.py --benchmark-preset readme`. Both paths and `make benchmark-readme` use the three batch-208 shapes (`300 x 100`, `300 x 300`, `300 x 600`) with five fresh-process rounds, three warmup calls and thirty repetitions by default.
 
-To compare two revisions on one GPU, choose `ab` on `dispatch_gpu-benchmarks.yml`, set `ref` to a pushed candidate, and set `reference` to a full commit SHA. A reference must contain the Python package under `src/` and a compatible benchmark CLI. For example, use `881e5c3d6caa1f18853c6b5dbbe89a41ff949199`, a post-release revision with the required interface. The actual `0.1.0` tag uses an older layout and CLI.
+To compare two revisions on one GPU, choose `ab` on `dispatch_gpu-benchmarks.yml`, set `ref` to a pushed candidate, and set `reference` to a full commit SHA. A reference must contain the Python package under `src/` and a benchmark CLI that has `--preset`, labels its measurement scope with the in-kernel and checked-mode validation notes, and runs the four-shape `wide` preset. For example, use `9a0ea8a55b5bef88f1cc9ce384ff0cabe7468391`, the first revision that meets all three. Earlier revisions, including `0.1.0` (no `--preset` option) and `881e5c3` (older validation label and a three-shape `wide`), fail the comparison.
 
 Run the same preset locally with `modal run .modal/runner.py --benchmark-preset ab --ab-reference <commit> --benchmark-args="--gain-threshold 0.90 --guard 1.03"`. In the Actions `benchmark_args` field, enter `--gain-threshold 0.90 --guard 1.03` without surrounding quotes. The default comparison measures both revisions and repeats the reference for three fresh-process rounds per preset. It checks matching input digests and timing settings per shape. The RF-DETR gain is one minus the median ratio and must exceed the median absolute per-shape reference drift. The default median ratio limit is `0.90`. The worst matched `wide` ratio must be at most `1.03` and every shape must be covered to pass. Partial coverage is diagnostic. The run can take up to a few hours.
 

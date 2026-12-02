@@ -25,22 +25,22 @@
 
 ## Install
 
-Python 3.10 or newer is required. Install `0.1.0` or any newer release from PyPI:
+Python 3.10 or newer is required. Install `0.2.0` or any newer release from PyPI:
 
 ```bash
-python -m pip install "torch-hungarian>=0.1.0"
+python -m pip install "torch-hungarian>=0.2.0"
 ```
 
 <details>
 <summary>Other ways to install: latest, development version, editable checkout, legacy CUDA line</summary>
 
-| Need                                                                 | Command                                                                                                                     |
-| -------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| Latest release                                                       | `python -m pip install torch-hungarian`                                                                                     |
-| Minimum version, for dependency declarations                         | `torch-hungarian>=0.1.0`                                                                                                    |
-| Current development version (adds `batch_linear_assignment_indices`) | `python -m pip install "torch-hungarian @ git+https://github.com/Borda/torch-hungarian.git@develop"`                        |
-| Local checkout, editable                                             | `python -m pip install -e .` from the repository root                                                                       |
-| Legacy compiled CUDA line, T4 included                               | `python -m pip install "torch-linear-assignment==0.0.6"`, see [Legacy CUDA implementation](#legacy-cuda-implementation-00x) |
+| Need                                         | Command                                                                                                                     |
+| -------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
+| Latest release                               | `python -m pip install torch-hungarian`                                                                                     |
+| Minimum version, for dependency declarations | `torch-hungarian>=0.2.0`                                                                                                    |
+| Current development version                  | `python -m pip install "torch-hungarian @ git+https://github.com/Borda/torch-hungarian.git@develop"`                        |
+| Local checkout, editable                     | `python -m pip install -e .` from the repository root                                                                       |
+| Legacy compiled CUDA line, T4 included       | `python -m pip install "torch-linear-assignment==0.0.6"`, see [Legacy CUDA implementation](#legacy-cuda-implementation-00x) |
 
 </details>
 
@@ -98,7 +98,7 @@ Minimising is the default. To maximise a score, pass `-score` as the cost. A cos
 
 ### Index pairs and validation modes
 
-The development version adds `batch_linear_assignment_indices(cost)`. Run the examples below after installing the current checkout with `python -m pip install .` from the repository root. Both tensors in the returned `(row_ind, col_ind)` pair are `torch.long`, live on the input's device, and have the fixed shape `(B, min(W, T))`. On Triton, building those pairs from the solver output adds no host reads.
+Release `0.2.0` adds `batch_linear_assignment_indices(cost)`. Both tensors in the returned `(row_ind, col_ind)` pair are `torch.long`, live on the input's device, and have the fixed shape `(B, min(W, T))`. On Triton, building those pairs from the solver output adds no host reads.
 
 ```python
 from torch_linear_assignment import batch_linear_assignment_indices
@@ -172,7 +172,7 @@ Cost tensors have shape `(B, W, T)`: `B` independent problems, `W` workers (rows
 | ----------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `batch_linear_assignment(cost)`                             | `assignment`, a `torch.long` tensor of shape `(B, W)`: the task of each worker, or `-1` if the worker is unmatched                       | You want the per-worker view, as in the upstream project                                                                                                                                                                                         |
 | `assignment_to_indices(assignment)`                         | `(row_ind, col_ind)`, each `(B, K)` with `K` matches per problem                                                                         | You need SciPy-style pairs from an existing assignment. Synchronises with the host to size its output, so it cannot be captured in a CUDA graph. Raises `ValueError("Inconsistent matching sizes.")` if the problems have different match counts |
-| `batch_linear_assignment_indices(cost, *, validate="full")` | `(row_ind, col_ind)`, each `torch.long` on the input's device with fixed shape `(B, min(W, T))`; `row_ind` is sorted within each problem | You want pairs directly, in a training loop or a CUDA graph. Added after `0.1.0`                                                                                                                                                                 |
+| `batch_linear_assignment_indices(cost, *, validate="full")` | `(row_ind, col_ind)`, each `torch.long` on the input's device with fixed shape `(B, min(W, T))`; `row_ind` is sorted within each problem | You want pairs directly, in a training loop or a CUDA graph. Added in `0.2.0`                                                                                                                                                                    |
 
 `validate` accepts `"full"` (default) and `"off"`, described under [Index pairs and validation modes](#index-pairs-and-validation-modes). `torch_linear_assignment.__version__` holds the installed version.
 
@@ -190,14 +190,14 @@ Validation errors depend on the call path. Shape, dtype and validation mode erro
 
 The public API is `batch_linear_assignment(cost)` and `batch_linear_assignment_indices(cost)` with cost shape `(B, W, T)`. Assignments have shape `(B, W)`, use `torch.long`, and contain `-1` for an unmatched worker.
 
-| Input and runtime                                                                                 | Backend and behavior                                                                                   |
-| ------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
-| CPU input on any supported OS                                                                     | SciPy on CPU. This remains the reference path.                                                         |
-| Linux NVIDIA GPU with compute capability 8.0 or newer, Torch >= 2.4, and Triton available         | Lazy Triton CUDA backend. The first call can include Triton compilation.                               |
-| CUDA input on an unsupported OS or GPU (including T4), or with missing/ineligible Triton or Torch | Warn once, solve with SciPy on CPU, and return the assignment on the input device.                     |
-| MPS, XPU or other non-CUDA accelerator input                                                      | Solve with SciPy on CPU and return the assignment on the input device without a CUDA fallback warning. |
+| Input and runtime                                                                                 | Backend and behavior                                                                                                                                   |
+| ------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| CPU input on any supported OS                                                                     | SciPy on CPU. This remains the reference path.                                                                                                         |
+| Linux NVIDIA GPU with compute capability 8.0 or newer, Torch >= 2.4, and Triton available         | Lazy Triton CUDA backend, except for the small batches described below, which SciPy solves on the host. The first call can include Triton compilation. |
+| CUDA input on an unsupported OS or GPU (including T4), or with missing/ineligible Triton or Torch | Warn once, solve with SciPy on CPU, and return the assignment on the input device.                                                                     |
+| MPS, XPU or other non-CUDA accelerator input                                                      | Solve with SciPy on CPU and return the assignment on the input device without a CUDA fallback warning.                                                 |
 
-A CUDA input on a supported GPU is still solved on the host, without the fallback warning, when the batch is too small to pay for a launch: one problem, two problems with `max(W, T) <= 64`, or up to four problems with `max(W, T) <= 32`. SciPy wins there even after the transfers, and the result returns on the input's device either way. Call the private Triton backend directly if you need the kernel at those sizes.
+A CUDA input on a supported GPU is still solved on the host, without the fallback warning, when the batch is too small to pay for a launch: one problem, two problems with `max(W, T) <= 64`, or up to four problems with `max(W, T) <= 32`. The rule assumes SciPy wins there even after the transfers; no in-tree benchmark measures the thresholds. The result returns on the input's device either way. Call the private Triton backend directly if you need the kernel at those sizes.
 
 The solver promotes `float16`, `bfloat16`, and integer costs to `float32`; `float64` costs remain `float64`. Triton execution disables autocast, so precision already lost before entry cannot be recovered.
 
@@ -211,6 +211,7 @@ For checked Triton calls and SciPy-backed calls, `NaN` and `-inf` raise `ValueEr
 - **Several GPUs.** A cost on any CUDA device is solved on that device, with no `torch.cuda.device(...)` context needed and non-default streams supported. A two-device acceptance test runs in CI.
 - **Ties.** When several assignments have the same total cost, the one returned can differ from SciPy's. Compare objective values, not indices, on tied costs.
 - **Large batches.** Per-batch offsets use 64-bit arithmetic, so a large batch no longer wraps its addresses at 2^31 elements.
+- **float32 accuracy with large offsets.** When every row's subtraction is exact, the Triton search subtracts each row's minimum, so float32 costs with a large common offset keep an assignment that matches SciPy's. A matrix with any row outside that condition uses the original search arithmetic.
 - **Autograd.** The returned assignment is integer and not differentiable. If you need gradients, index the cost with the returned pairs: `cost.gather(2, ...)` or advanced indexing keeps the graph.
 - **Pinning inside another project.** A package that depends on this one by an exact version does not receive newer releases until that pin is relaxed. RF-DETR 1.12.0 and 1.12.1 pin `torch-hungarian==0.1.0rc0` in their `train` extra. RF-DETR's `develop` branch has depended on the upstream `torch-linear-assignment` distribution since its pull request 1736, and both distributions provide the import `torch_linear_assignment`, so an environment can hold only one of them.
 
@@ -218,7 +219,7 @@ For checked Triton calls and SciPy-backed calls, `NaN` and `-inf` raise `ValueEr
 
 All numbers below are batch-208 `float32` problems on real GPUs and every assignment matched SciPy exactly. Each timing cell is `transpose / square / direct` in milliseconds for the shapes `300 x 100`, `300 x 300` and `300 x 600` (`workers x tasks`). Ratios above `1.0x` mean Triton is faster. Values are rounded to one decimal.
 
-### Current measurements
+### Measurements at `52e32fe`
 
 The `readme` preset ran through Modal with full validation (`validation=full`) and five fresh-process rounds. The GPU columns report the private Triton adapter lane (`triton/full`). The harness measures public API latency separately in `public_cuda/triton`.
 
@@ -234,7 +235,7 @@ The `readme` preset ran through Modal with full validation (`validation=full`) a
 | H100 (first, cached) | 54.1 / 556.3 / 321.7 | 419.7 / 408.0 / 421.5       | 0.13x / 1.36x / 0.76x   |
 | H100 (warm)          | 52.1 / 554.1 / 324.3 | 0.9 / 5.8 / 2.0             | 57.9x / 95.5x / 162.2x  |
 
-Warm speedups over SciPy span `35.7x` to `162.2x` with exact assignment parity in every row. The three GPUs are an NVIDIA L4, an NVIDIA A100-SXM4-40GB and an NVIDIA H100 80GB HBM3. All six runs are GitHub Actions runs at commit `52e32fe`, the merge of the host-overhead pull request. The cached rows come from [L4 `46090230990`](https://github.com/Borda/torch-hungarian/actions/runs/46090230990), [A100 `46125879842`](https://github.com/Borda/torch-hungarian/actions/runs/46125879842) and [H100 `46090346243`](https://github.com/Borda/torch-hungarian/actions/runs/46090346243). The A100 cached run is a rerun, because the first attempt failed on a Modal rate limit before it measured anything. The records are source-bound JSONL.
+Warm speedups over SciPy span `35.7x` to `162.2x` with exact assignment parity in every row. The three GPUs are an NVIDIA L4, an NVIDIA A100-SXM4-40GB and an NVIDIA H100 80GB HBM3. All six runs are GitHub Actions runs at commit `52e32fe`, the merge of the host-overhead pull request. The cached rows come from [L4 `46090230990`](https://github.com/Borda/torch-hungarian/actions/runs/46090230990), [A100 `46125879842`](https://github.com/Borda/torch-hungarian/actions/runs/46125879842) and [H100 `46090346243`](https://github.com/Borda/torch-hungarian/actions/runs/46090346243). The A100 cached run is a rerun, because the first attempt failed on a Modal rate limit before it measured anything. The records are source-bound JSONL. These runs predate the restored compile-time dimensions in pull request 14 (`9a0ea8a`), so `0.2.0` timings can differ.
 
 For example, the H100 run reports public API cached first-call medians of `469.2 / 505.8 / 498.8` ms and warm medians of `1.0 / 5.9 / 2.1` ms. The A100 run reports public API cached first-call medians of `474.9 / 487.0 / 474.6` ms and warm medians of `1.5 / 10.2 / 3.0` ms. The L4 run reports `1300.3 / 1310.8 / 1310.6` ms and `1.5 / 7.0 / 3.6` ms. All three runs report exact parity for every shape across five rounds.
 
@@ -287,7 +288,7 @@ Evidence captured on 2026-08-20 at commit `eee95ffc` (`perf(triton): terminate c
 <details>
 <summary><b>How the benchmarks are run and reproduced</b></summary>
 
-GPU validation is author-run rather than hosted CI. The validation targets are Linux NVIDIA GPUs with compute capability 8.0 or newer (for example, L4, A100, H100, or RTX PRO 6000 Blackwell):
+GPU validation runs on hosted Modal GPUs through manual dispatch or a maintainer-applied pull request label, and the earlier measurements were author-run. The validation targets are Linux NVIDIA GPUs with compute capability 8.0 or newer (for example, L4, A100, H100, or RTX PRO 6000 Blackwell):
 
 ```bash
 make validate   # correctness once; prints GPU metadata when available
@@ -329,12 +330,12 @@ Run both cells on each fresh Colab GPU runtime and retain the two JSONL artifact
 
 ```python
 !make validate
-!make benchmark BENCHMARK_ARGS="--label current-triton --expect-package-version 0.1.0 --expect-implementation triton --process-rounds 5 --repetitions 30"
+!make benchmark BENCHMARK_ARGS="--label current-triton --expect-package-version 0.2.0 --expect-implementation triton --process-rounds 5 --repetitions 30"
 ```
 
 Pair only matching device, shape, dtype, seed, validation mode, and timing statistic when computing `SciPy / Triton` or `legacy / Triton`. Use `make benchmark-evidence` for the bounded batch-208 validation-overhead and memory run.
 
-For kernel diagnosis, capture a trace separately from the timing run; profiler overhead must never be reported as benchmark latency:
+For kernel diagnosis, capture a trace separately from the timing run; profiler overhead must never be reported as benchmark latency. Batch 208 routes to Triton on a supported GPU. On an unsupported GPU the call falls back to SciPy and the checks below still pass, so confirm in the trace that the Triton kernel ran:
 
 ```python
 import sys
@@ -372,7 +373,7 @@ The command exits nonzero if any invocation fails exact parity. The JSONL file r
 
 ## Integrations
 
-**RF-DETR.** [RF-DETR](https://github.com/roboflow/rf-detr) 1.12.1 uses `batch_linear_assignment` in its CUDA matcher and converts the result to index pairs itself. The next release (planned as `0.2.0`) adds `batch_linear_assignment_indices`, which returns those pairs directly, so the conversion in RF-DETR's `_solve_to_indices` can be dropped. RF-DETR's own matching problems are small (300 queries per group, 1 to about 30 targets), so the fixed cost of a call matters more than the kernel loop; the `rfdetr` benchmark preset measures exactly those shapes.
+**RF-DETR.** [RF-DETR](https://github.com/roboflow/rf-detr) 1.12.1 uses `batch_linear_assignment` in its CUDA matcher and converts the result to index pairs itself. Release `0.2.0` adds `batch_linear_assignment_indices`, which returns those pairs directly, so the conversion in RF-DETR's `_solve_to_indices` can be dropped. RF-DETR's own matching problems are small (300 queries per group, 1 to about 30 targets), so the fixed cost of a call matters more than the kernel loop; the `rfdetr` benchmark preset measures exactly those shapes.
 
 The notebook [`examples/rfdetr_integration.ipynb`](examples/rfdetr_integration.ipynb) shows how a training loop such as RF-DETR's moves from `batch_linear_assignment` plus its own index conversion to `batch_linear_assignment_indices`, checks that both return the same pairs, and times them on a GPU runtime.
 
@@ -384,26 +385,26 @@ The test suite includes `tests/integrations/`, which compares RF-DETR 1.12.1's b
 git clone https://github.com/Borda/torch-hungarian.git
 cd torch-hungarian
 make install-dev     # editable install plus the test tooling
-make test            # unit tests (tests/unittests), runs anywhere
+make test            # unit tests (tests/unittests, benchmarks/_tests), runs anywhere
 ```
 
-| Target                    | What it does                                                                                                                                   |
-| ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `make install`            | Editable pure-source install                                                                                                                   |
-| `make install-dev`        | `install` plus the test tooling                                                                                                                |
-| `make install-rfdetr`     | `install-dev` plus `rfdetr`, then verifies the checkout is the imported copy (its `torchvision` pin installs torch 2.8.0 over the local build) |
-| `make install-legacy`     | Installs and verifies the exact PyPI `0.0.6` baseline, for cross-version benchmarks in a separate environment                                  |
-| `make test`               | Unit tests (`tests/unittests`)                                                                                                                 |
-| `make test-rfdetr`        | RF-DETR integration tests; fails if `rfdetr` is missing                                                                                        |
-| `make validate-cpu`       | `install-dev` and `test`; runs anywhere                                                                                                        |
-| `make validate-gpu`       | GPU test and metadata lane; skips cleanly without a CUDA device                                                                                |
-| `make validate-gpu-multi` | Two-GPU compiled Triton acceptance; fails unless two eligible GPUs are visible                                                                 |
-| `make validate`           | Correctness tests once, with GPU metadata when available                                                                                       |
-| `make benchmark`          | SciPy and available GPU comparisons, with JSONL and a cold/warm table                                                                          |
-| `make benchmark-evidence` | Paired validation overhead, memory and isolated cold evidence                                                                                  |
-| `make benchmark-rfdetr`   | RF-DETR training shapes, with validation-off solver time                                                                                       |
-| `make benchmark-wide`     | Wide and square shapes, with validation-off solver time                                                                                        |
-| `make benchmark-readme`   | The batch-208 shapes of the performance table, five process rounds                                                                             |
+| Target                    | What it does                                                                                                                                                                         |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `make install`            | Editable pure-source install                                                                                                                                                         |
+| `make install-dev`        | `install` plus the test tooling                                                                                                                                                      |
+| `make install-rfdetr`     | `install-dev` plus `rfdetr`, then verifies the checkout is the imported copy (its `torchvision` pin installs torch 2.8.0 over the local build; CI covers this install on Linux only) |
+| `make install-legacy`     | Installs and verifies the exact PyPI `0.0.6` baseline, for cross-version benchmarks in a separate environment                                                                        |
+| `make test`               | Unit tests (`tests/unittests`, `benchmarks/_tests`)                                                                                                                                  |
+| `make test-rfdetr`        | RF-DETR integration tests; fails if `rfdetr` is missing                                                                                                                              |
+| `make validate-cpu`       | `install-dev` and `test`; runs anywhere                                                                                                                                              |
+| `make validate-gpu`       | GPU test and metadata lane; skips cleanly without a CUDA device                                                                                                                      |
+| `make validate-gpu-multi` | Two-GPU compiled Triton acceptance; fails unless two eligible GPUs are visible                                                                                                       |
+| `make validate`           | Correctness tests once, with GPU metadata when available                                                                                                                             |
+| `make benchmark`          | SciPy and available GPU comparisons, with JSONL and a cold/warm table                                                                                                                |
+| `make benchmark-evidence` | Paired validation overhead, memory and isolated cold evidence                                                                                                                        |
+| `make benchmark-rfdetr`   | RF-DETR training shapes, with validation-off solver time                                                                                                                             |
+| `make benchmark-wide`     | Wide and square shapes, with validation-off solver time                                                                                                                              |
+| `make benchmark-readme`   | The batch-208 shapes of the performance table, five process rounds                                                                                                                   |
 
 Linting runs through `pre-commit`, not through `make`. Dependency groups in `pyproject.toml` (`test`, `develop`, `rfdetr`, `modal`) are for development and stay out of the published metadata.
 
@@ -411,12 +412,12 @@ Linting runs through `pre-commit`, not through `make`. Dependency groups in `pyp
 
 **Hosted GPU CI.** GitHub's runners have no GPU, so the compiled-kernel tests run on [Modal](https://modal.com) GPUs. Pushes to `main` and `develop` run the GPU tests, and maintainers can start more runs by label or by hand:
 
-| Trigger                                          | Runs                                                                                                            |
-| ------------------------------------------------ | --------------------------------------------------------------------------------------------------------------- |
-| Label `run-gpu-tests` on a pull request          | The GPU test suite, plus the two-GPU tests on two GPUs, with the result commented on the pull request           |
-| Label `run-gpu-benchmarks` on a pull request     | The `rfdetr` and `wide` benchmark presets, with the table commented on the pull request                         |
-| Manual dispatch of `dispatch_gpu-tests.yml`      | The GPU tests on a chosen GPU, revision and list of device counts                                               |
-| Manual dispatch of `dispatch_gpu-benchmarks.yml` | A chosen preset (`all`, `rfdetr`, `wide` or `readme`) on a chosen GPU and revision; `readme` runs only this way |
+| Trigger                                          | Runs                                                                                                                          |
+| ------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------- |
+| Label `run-gpu-tests` on a pull request          | The GPU test suite, plus the two-GPU tests on two GPUs, with the result commented on the pull request                         |
+| Label `run-gpu-benchmarks` on a pull request     | The `rfdetr` and `wide` benchmark presets, with the table commented on the pull request                                       |
+| Manual dispatch of `dispatch_gpu-tests.yml`      | The GPU tests on a chosen GPU, revision and list of device counts                                                             |
+| Manual dispatch of `dispatch_gpu-benchmarks.yml` | A chosen preset (`all`, `rfdetr`, `wide`, `readme` or `ab`) on a chosen GPU and revision; `readme` and `ab` run only this way |
 
 The runner, the GPU fallback rules, the required secrets and the cost notes are in [`.modal/README.md`](.modal/README.md). Compiled-kernel tests skip themselves on a machine without a supported GPU, so a green CPU run is not GPU evidence.
 
@@ -447,7 +448,7 @@ The following author-run batch-208 FP32 comparison uses the same `transpose / sq
 | RTX 6000 (first, shared) | 35.4 / 607.1 / 248.0 | 0.7 / 5.5 / 2.2  | ~50.6x / 110.4x / 112.7x |
 | RTX 6000 (warm)          | 35.4 / 607.6 / 249.3 | 0.5 / 5.4 / 2.2  | ~70.8x / 112.5x / 113.3x |
 
-Triton is faster in all 30 paired warm cases on each measured supported GPU; the weakest displayed ratio is about `6.0x`. T4 has no Triton timing because it is below the supported compute capability, and the legacy `0.0.6` baseline has not been run on H100, so its rows there stay `?`. The `first, shared` caveat from the historical measurements above applies equally here.
+Triton is faster in all 30 paired warm cases on each measured supported GPU; the weakest displayed ratio is about `27.8x`. T4 has no Triton timing because it is below the supported compute capability, and the legacy `0.0.6` baseline has not been run on H100, so its rows there stay `?`. The `first, shared` caveat from the historical measurements above applies equally here.
 
 ## Credits and project scope
 
