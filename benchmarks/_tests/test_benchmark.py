@@ -257,6 +257,7 @@ def test_attach_cpu_speedups_pairs_measured_public_cuda_with_scipy() -> None:
             "input_dtype": "float32",
             "seed": 32,
             "input_sha256": "same-input",
+            "process_statistics": {"status": "measured"},
             "timing": {"cold_first_call_ms": 20.0, "warm_ms": {"median": 10.0, "p95": 12.0}},
         },
         {
@@ -267,6 +268,7 @@ def test_attach_cpu_speedups_pairs_measured_public_cuda_with_scipy() -> None:
             "input_dtype": "float32",
             "seed": 32,
             "input_sha256": "same-input",
+            "process_statistics": {"status": "measured"},
             "timing": {"cold_first_call_ms": 5.0, "warm_ms": {"median": 2.0, "p95": 3.0}},
         },
     ]
@@ -301,6 +303,53 @@ def test_attach_cpu_speedups_withholds_rows_without_comparable_gpu_work(
 
     assert "speedup_vs_scipy_cpu" not in gpu
     assert reason in gpu["speedup_withheld"]
+
+
+def _rounds_without_statistics(*rounds: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return round records as the workers write them, before the rounds are aggregated."""
+    return [{key: value for key, value in record.items() if key != "process_statistics"} for record in rounds]
+
+
+@pytest.mark.parametrize("failed_lane", ["public_cuda", "scipy"])
+def test_raw_records_get_no_speedup_when_a_lane_lost_a_process_round(failed_lane: str) -> None:
+    """A round that timed out in either lane leaves the measured rounds of that lane without a speedup."""
+    rounds = {
+        backend: [_round_record(backend, 0, 2.0 if backend == "public_cuda" else 10.0)]
+        for backend in ("scipy", "public_cuda")
+    }
+    for backend, measured in rounds.items():
+        measured.append(
+            _unmeasured_round(backend, 1, "worker_timeout")
+            if backend == failed_lane
+            else _round_record(backend, 1, 2.0 if backend == "public_cuda" else 10.0)
+        )
+    records = _rounds_without_statistics(*rounds["scipy"], *rounds["public_cuda"])
+
+    benchmark._attach_process_statistics(records, 2)
+    benchmark._attach_cpu_speedups(records)
+
+    measured_gpu = [r for r in records if r["backend"] == "public_cuda" and r["status"] == "measured"]
+    assert measured_gpu
+    assert all("speedup_vs_scipy_cpu" not in record for record in measured_gpu)
+    # The round that lost its SciPy partner has nothing to pair with, so only the paired round names the reason.
+    assert any("did not complete every process round" in record.get("speedup_withheld", "") for record in measured_gpu)
+
+
+def test_raw_records_keep_the_speedup_when_every_process_round_completed() -> None:
+    """Complete rounds in both lanes still carry the speedup of each round."""
+    records = _rounds_without_statistics(
+        _round_record("scipy", 0, 10.0),
+        _round_record("scipy", 1, 10.0),
+        _round_record("public_cuda", 0, 2.0),
+        _round_record("public_cuda", 1, 2.0),
+    )
+
+    benchmark._attach_process_statistics(records, 2)
+    benchmark._attach_cpu_speedups(records)
+
+    gpu = [record for record in records if record["backend"] == "public_cuda"]
+    assert [record["speedup_vs_scipy_cpu"]["warm_median"] for record in gpu] == [5.0, 5.0]
+    assert all("speedup_withheld" not in record for record in gpu)
 
 
 def test_format_table_keeps_cold_time_and_paired_warm_speedup_visible() -> None:

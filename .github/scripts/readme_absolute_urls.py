@@ -37,6 +37,8 @@ _REFERENCE_DEFINITION = re.compile(
 _FENCE_OPEN = re.compile(r"[ \t]*(?P<fence>`{3,}(?=[^`]*$)|~{3,})")
 _FENCE_CLOSE = re.compile(r"[ \t]*(?P<fence>`{3,}|~{3,})[ \t]*$")
 _LIST_ITEM = re.compile(r" {0,3}(?:[-+*]|\d{1,9}[.)])(?:[ \t]|$)")
+# The marker of a list item and the spaces after it: they set the column where the item's content starts.
+_LIST_MARKER = re.compile(r"(?P<indent>[ \t]*)(?P<marker>[-+*]|\d{1,9}[.)])(?P<gap> *)")
 _ATX_HEADING = re.compile(r" {0,3}#{1,6}(?:[ \t]|$)")
 _LINE = re.compile(r"[^\n]*\n|[^\n]+")
 _BACKTICKS = re.compile(r"`+")
@@ -132,6 +134,8 @@ class _CodeBlockScanner:
     def __init__(self) -> None:
         self._fence: tuple[str, int] | None = None
         self._in_list = False
+        #: The column where the innermost open list item's content starts, 0 outside a list.
+        self._content_column = 0
         self._previous = _LineKind.BLANK
 
     def is_code(self, line: str) -> bool:
@@ -144,6 +148,7 @@ class _CodeBlockScanner:
         blank = not content.strip()
         if not blank and self._previous is _LineKind.BLANK and indent < _LIST_CONTENT_INDENT:
             self._in_list = bool(_LIST_ITEM.match(content))
+            self._content_column = 0
         opener = _FENCE_OPEN.match(content)
         if opener and (indent < _CODE_INDENT or self._in_list):
             self._fence = (opener["fence"][0], len(opener["fence"]))
@@ -166,11 +171,36 @@ class _CodeBlockScanner:
         """Classify a line outside any fence, and note when it opens a list."""
         if blank:
             return _LineKind.BLANK
-        if indent >= _CODE_INDENT and not self._in_list and self._previous is not _LineKind.PARAGRAPH:
+        if self._starts_code(indent):
             return _LineKind.CODE
         if _LIST_ITEM.match(content):
             self._in_list = True
+            self._content_column = self._item_content_column(content)
         return _LineKind.BREAK if _ATX_HEADING.match(content) else _LineKind.PARAGRAPH
+
+    def _starts_code(self, indent: int) -> bool:
+        """Tell whether a non-blank line at this indentation is indented code.
+
+        Outside a list it needs four columns and may not continue a paragraph. Inside a list item the
+        code is indented four columns past the item's content, and follows a blank line or more code.
+        """
+        if not self._in_list:
+            return indent >= _CODE_INDENT and self._previous is not _LineKind.PARAGRAPH
+        return (
+            indent >= self._content_column + _CODE_INDENT
+            and self._content_column > 0
+            and self._previous in (_LineKind.BLANK, _LineKind.CODE)
+        )
+
+    @staticmethod
+    def _item_content_column(content: str) -> int:
+        """Return the column where the content of the list item on this line starts."""
+        marker = _LIST_MARKER.match(content)
+        assert marker is not None
+        gap = len(marker["gap"])
+        width = _indent_width(marker["indent"]) + len(marker["marker"])
+        # Five or more spaces after the marker start indented code inside the item, so the content column is one.
+        return width + (gap if 1 <= gap <= _CODE_INDENT else 1)
 
 
 def _escaped(text: str, index: int) -> bool:
@@ -216,31 +246,49 @@ class _CodeRanges:
 
     def __init__(self, text: str) -> None:
         scanner = _CodeBlockScanner()
-        ranges: list[tuple[int, int]] = []
+        blocks: list[tuple[int, int]] = []
+        spans: list[tuple[int, int]] = []
         prose_start = 0
         for line in _LINE.finditer(text):
             if scanner.is_code(line[0]):
-                ranges.extend(_code_spans(text, prose_start, line.start()))
-                ranges.append(line.span())
+                spans.extend(_code_spans(text, prose_start, line.start()))
+                blocks.append(line.span())
                 prose_start = line.end()
-        ranges.extend(_code_spans(text, prose_start, len(text)))
-        self._ranges = ranges
-        self._starts = [range_start for range_start, _ in ranges]
+        spans.extend(_code_spans(text, prose_start, len(text)))
+        self._blocks = blocks
+        self._all = sorted([*blocks, *spans])
 
-    def overlaps(self, start: int, end: int) -> bool:
-        """Tell whether any code lies within ``text[start:end]``."""
-        index = bisect.bisect_right(self._starts, start)
-        if index and self._ranges[index - 1][1] > start:
+    def overlaps(self, start: int, end: int, *, spans: bool = True) -> bool:
+        """Tell whether any code lies within ``text[start:end]``.
+
+        Args:
+            start: First character of the stretch.
+            end: End of the stretch, exclusive.
+            spans: Count inline code spans as code; False looks only at fenced and indented blocks.
+        """
+        ranges = self._all if spans else self._blocks
+        index = bisect.bisect_right(ranges, (start, float("inf")))
+        if index and ranges[index - 1][1] > start:
             return True
-        return index < len(self._ranges) and self._ranges[index][0] < end
+        return index < len(ranges) and ranges[index][0] < end
 
 
 def _rewrite_target(
-    match: re.Match[str], code: _CodeRanges, repo: str, ref: str, root: Path, replaced: list[tuple[str, str]]
+    match: re.Match[str],
+    code: _CodeRanges,
+    repo: str,
+    ref: str,
+    root: Path,
+    replaced: list[tuple[str, str]],
+    definition: bool = False,
 ) -> str:
-    """Return the matched link with its target made absolute, or unchanged when it is code or not relative."""
+    """Return the matched link with its target made absolute, or unchanged when it is code or not relative.
+
+    A reference definition is a block of its own, so inline code spans never apply to it: the backticks
+    of its title are literal text. Only a fenced or indented code block makes it code.
+    """
     target = match["target"]
-    if code.overlaps(match.start(), match.end()) or not is_relative(target):
+    if code.overlaps(match.start(), match.end(), spans=not definition) or not is_relative(target):
         return match[0]
     path = target.removeprefix("./").split("#", 1)[0].split("?", 1)[0]
     if not (root / path).exists():
@@ -283,7 +331,13 @@ def absolutize(text: str, repo: str, ref: str, root: Path) -> tuple[str, list[tu
     for pattern in (_HTML_ATTRIBUTE, _MARKDOWN_TARGET, _REFERENCE_DEFINITION):
         # Rewriting a target adds no backtick or line, but the offsets shift, so each pass rescans.
         rewrite = functools.partial(
-            _rewrite_target, code=_CodeRanges(text), repo=repo, ref=ref, root=root, replaced=replaced
+            _rewrite_target,
+            code=_CodeRanges(text),
+            repo=repo,
+            ref=ref,
+            root=root,
+            replaced=replaced,
+            definition=pattern is _REFERENCE_DEFINITION,
         )
         text = pattern.sub(rewrite, text)
     return text, replaced

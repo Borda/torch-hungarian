@@ -1131,6 +1131,17 @@ def _speedup_exclusion(gpu: dict[str, Any], cpu: dict[str, Any]) -> str | None:
     return None
 
 
+def _raw_speedup_exclusion(gpu: dict[str, Any], cpu: dict[str, Any]) -> str | None:
+    """Explain why a per-round record has no speedup: the rows are not comparable, or a lane lost a round.
+
+    The rounds must be aggregated first, since a row without process statistics counts as incomplete.
+    """
+    for lane, row in (("GPU", gpu), ("SciPy", cpu)):
+        if row.get("process_statistics", {}).get("status") != "measured":
+            return f"the {lane} lane did not complete every process round"
+    return _speedup_exclusion(gpu, cpu)
+
+
 def _attach_cpu_speedups(records: list[dict[str, Any]]) -> None:
     """Attach cold and warm CUDA speedups for measured records sharing a SciPy input.
 
@@ -1150,7 +1161,7 @@ def _attach_cpu_speedups(records: list[dict[str, Any]]) -> None:
         cpu_record = cpu_records.get(_case_key(record))
         if cpu_record is None:
             continue
-        exclusion = _speedup_exclusion(record, cpu_record)
+        exclusion = _raw_speedup_exclusion(record, cpu_record)
         if exclusion is not None:
             record["speedup_withheld"] = exclusion
             continue
@@ -1746,9 +1757,10 @@ def main() -> None:
     gpu_state_end = _nvidia_smi_metadata()
     for record in records:
         record.setdefault("run_metadata", run_metadata)["gpu_state_end"] = gpu_state_end
+    # The speedups need each lane's rounds aggregated first, so a lane with a failed round gets none.
+    _attach_process_statistics(records, arguments.process_rounds)
     _attach_cpu_speedups(records)
     _attach_validation_overheads(records)
-    _attach_process_statistics(records, arguments.process_rounds)
     case_records = list(records)
     incomplete = any(not _case_is_complete(record) for record in case_records)
     parity_failures = sum(_parity_failed(record) for record in case_records)

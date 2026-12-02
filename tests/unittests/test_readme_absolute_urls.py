@@ -114,6 +114,21 @@ class TestAbsolutize:
                 f"1. item\n\n    - [License]({BLOB}/LICENSE)\n",
                 id="nested-list-item",
             ),
+            pytest.param(
+                '[license]: LICENSE "License for `torch-hungarian`"\n',
+                f'[license]: {BLOB}/LICENSE "License for `torch-hungarian`"\n',
+                id="definition-title-with-backticks",
+            ),
+            pytest.param(
+                "Text with `code`\n\n[license]: LICENSE 'a `b` c'\n",
+                f"Text with `code`\n\n[license]: {BLOB}/LICENSE 'a `b` c'\n",
+                id="definition-title-after-a-code-span",
+            ),
+            pytest.param(
+                "- item\n\n    still the item\n\n  [License](LICENSE)\n",
+                f"- item\n\n    still the item\n\n  [License]({BLOB}/LICENSE)\n",
+                id="list-paragraph-below-the-code-indent",
+            ),
         ],
     )
     def test_rewrites_outside_code(self, rewriter: ModuleType, checkout: Path, text: str, expected: str) -> None:
@@ -136,6 +151,11 @@ class TestAbsolutize:
             pytest.param("```\n```py\n[x](missing.svg)\n```\n", id="info-string-does-not-close"),
             pytest.param("```\n[x](missing.svg)\n", id="unclosed-fence"),
             pytest.param("- item\n\n    ```\n    [x](missing.svg)\n    ```\n", id="fence-in-list-item"),
+            pytest.param("- item\n\n      [example](missing.svg)\n", id="indented-code-in-list-item"),
+            pytest.param("1. item\n\n       [example](missing.svg)\n", id="indented-code-in-numbered-item"),
+            pytest.param("- item\n  - nested\n\n        [example](missing.svg)\n", id="indented-code-in-nested-item"),
+            pytest.param("- item\n\n      first\n\n      [example](missing.svg)\n", id="indented-code-after-more-code"),
+            pytest.param('```\n[x]: missing.svg "a `b`"\n```\n', id="definition-with-backticks-in-fence"),
             pytest.param("```\n[x]: missing.svg\n```\n", id="reference-definition-in-fence"),
             pytest.param("[^1]: missing note\n", id="footnote"),
             pytest.param("[x]: missing words here\n", id="not-a-definition"),
