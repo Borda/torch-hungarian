@@ -109,12 +109,18 @@ def _linear_assignment_kernel(
     row4col = row4col + batch_index * NUM_COLUMNS
     rowmin = rowmin + batch_index * NUM_ROWS
 
+    # These addresses depend only on the batch and lane, so they can be formed before any stores.
+    cost_columns = cost + lane
+    u_lanes = u + lane
+    v_lanes = v + lane
+    row4col_lanes = row4col + lane
+
     # Initialize this program's workspaces. The barrier after the pre-pass below orders these
     # stores before the first search reads them. The host zeroes the shared infeasibility flag.
-    tl.store(u + lane, 0.0, mask=row_mask)
-    tl.store(v + lane, 0.0, mask=column_mask)
+    tl.store(u_lanes, 0.0, mask=row_mask)
+    tl.store(v_lanes, 0.0, mask=column_mask)
     tl.store(col4row + lane, -1, mask=row_mask)
-    tl.store(row4col + lane, -1, mask=column_mask)
+    tl.store(row4col_lanes, -1, mask=column_mask)
     if WRITE_PAIRS:
         # Pairs a failed solve leaves unwritten still index in range.
         pair_rows = pair_rows + batch_index * NUM_ROWS
@@ -143,24 +149,42 @@ def _linear_assignment_kernel(
     # Order workspace initialization and row minima before the search's cross-lane reads.
     tl.debug_barrier()
 
+    # The pre-pass finalized both the minima and their mask before the barrier above.
+    row_offsets = tl.load(rowmin + lane, mask=row_mask & can_reduce, other=0.0)
+    # Initial search state depends only on the shape, lanes and dtype, with no workspace access.
+    initial_scan_positions = NUM_COLUMNS - lane - 1
+    empty_scan = tl.zeros((BLOCK_N,), tl.int1)
+    empty_path = tl.full((BLOCK_N,), -1, tl.int32)
+    potential_dtype: tl.constexpr = tl.float64 if IS_FP64 else tl.float32
+    potential_bits: tl.constexpr = tl.int64 if IS_FP64 else tl.int32
+    initial_path_costs = tl.full((BLOCK_N,), float("inf"), potential_dtype)
+    empty_row_costs = tl.zeros((BLOCK_N,), potential_dtype)
+    # Earlier searches can reach only their own row and previously matched rows, so this row's potential starts at zero.
+    initial_potential = tl.full((), 0.0, potential_dtype)
+
     failed = False
     for current_row in tl.range(0, NUM_ROWS, num_stages=1):
-        scanned_rows = tl.zeros((BLOCK_N,), tl.int1)
-        scanned_columns = tl.zeros((BLOCK_N,), tl.int1)
+        scanned_rows = empty_scan
+        scanned_columns = empty_scan
         active_columns = column_mask
-        scan_positions = NUM_COLUMNS - lane - 1
-        path = tl.full((BLOCK_N,), -1, tl.int32)
-        if IS_FP64:
-            shortest_path_costs = tl.full((BLOCK_N,), float("inf"), tl.float64)
-            scanned_row_costs = tl.zeros((BLOCK_N,), tl.float64)
-        else:
-            shortest_path_costs = tl.full((BLOCK_N,), float("inf"), tl.float32)
-            scanned_row_costs = tl.zeros((BLOCK_N,), tl.float32)
+        scan_positions = initial_scan_positions
+        path = empty_path
+        shortest_path_costs = initial_path_costs
+        scanned_row_costs = empty_row_costs
 
         sink = -1
-        current_potential = tl.load(u + current_row)
-        # A workspace-derived zero keeps this loop-carried value FP32 or FP64.
-        min_value = current_potential - current_potential
+        # Potentials are stable from the preceding barrier to the updates after this search.
+        # Mask the current row to avoid a vector read of the location written by the scalar update.
+        other_rows = row_mask & (lane != current_row)
+        row_potentials = tl.load(u_lanes, mask=other_rows, other=0.0)
+        column_potentials = tl.load(v_lanes, mask=column_mask, other=0.0)
+        row_terms = tl.join(row_potentials, row_offsets).to(potential_bits, bitcast=True)
+        # Augmentation writes these matches only after the search, past its first barrier.
+        matched_rows = tl.load(row4col_lanes, mask=column_mask, other=0)
+        unmatched_columns = matched_rows == -1
+        column_matches = tl.join(lane, matched_rows)
+
+        min_value = initial_potential
         search_row = current_row
         num_remaining = NUM_COLUMNS
 
@@ -168,22 +192,26 @@ def _linear_assignment_kernel(
         # the remaining masked column-search iterations after that point.
         searching = True
         while searching:
-            scanned_rows = scanned_rows | (row_mask & (lane == search_row) & searching)
+            search_row_mask = row_mask & (lane == search_row)
+            scanned_rows = scanned_rows | (search_row_mask & searching)
             candidate_mask = active_columns & searching
             previous_cost = shortest_path_costs
+            # Only the search row contributes, so XOR selects both values with their bits intact.
+            search_terms = tl.xor_sum(tl.where(search_row_mask[:, None], row_terms, 0), axis=0)
+            search_potential, search_offset = tl.split(search_terms.to(potential_dtype, bitcast=True))
             reduced_cost = (
                 min_value
-                - tl.load(u + search_row)
+                - search_potential
                 # Apply the verified shift before adding the path and potential terms.
                 + (
                     tl.load(
-                        cost + search_row * NUM_COLUMNS + lane,
+                        cost_columns + search_row * NUM_COLUMNS,
                         mask=candidate_mask,
                         other=float("inf"),
                     )
-                    - tl.load(rowmin + search_row, mask=can_reduce, other=0.0)
+                    - search_offset
                 )
-                - tl.load(v + lane, mask=candidate_mask, other=0.0)
+                - tl.where(candidate_mask, column_potentials, 0.0)
             )
             improved = candidate_mask & (reduced_cost < previous_cost)
             candidate_cost = tl.where(improved, reduced_cost, previous_cost)
@@ -200,9 +228,8 @@ def _linear_assignment_kernel(
             has_candidate = lowest != float("inf")
             step_valid = searching & has_candidate
             tied = candidate_mask & (candidate_cost == lowest)
-            matched_rows = tl.load(row4col + lane, mask=candidate_mask, other=0)
             last_unmatched_position = tl.max(
-                tl.where(tied & (matched_rows == -1), scan_positions, -1),
+                tl.where(tied & unmatched_columns, scan_positions, -1),
                 axis=0,
             )
             first_tied_position = tl.min(
@@ -214,12 +241,10 @@ def _linear_assignment_kernel(
                 last_unmatched_position,
                 first_tied_position,
             )
-            selected_column = tl.max(
-                tl.where(candidate_mask & (scan_positions == selected_position), lane, -1),
-                axis=0,
-            )
+            # Each active scan position names one column, so the same reduction can return its row.
+            selected = candidate_mask & (scan_positions == selected_position)
+            selected_column, selected_row = tl.split(tl.max(tl.where(selected[:, None], column_matches, -1), axis=0))
             selected_column = tl.where(step_valid, selected_column, 0)
-            selected_row = tl.load(row4col + selected_column)
 
             # A matched row enters the search tree through ``selected_column``.
             # Save that column's shortest cost by row now, avoiding a dynamic
@@ -255,21 +280,15 @@ def _linear_assignment_kernel(
         solved = sink != -1
         failed = failed | ~solved
 
-        tl.store(u + current_row, current_potential + min_value, mask=solved)
+        tl.store(u + current_row, initial_potential + min_value, mask=solved)
         visited_rows = scanned_rows
-        update_row = solved & row_mask & visited_rows & (lane != current_row)
-        # Load only the rows that are updated. Otherwise a vector load of `current_row` could race
-        # with the scalar store above, which is not synchronized with loads in other warps.
-        tl.store(
-            u + lane,
-            tl.load(u + lane, mask=update_row, other=0.0) + min_value - scanned_row_costs,
-            mask=update_row,
-        )
+        update_row = solved & other_rows & visited_rows
+        tl.store(u_lanes, row_potentials + min_value - scanned_row_costs, mask=update_row)
 
         update_column = solved & column_mask & scanned_columns
         tl.store(
-            v + lane,
-            tl.load(v + lane, mask=column_mask, other=0.0) - min_value + shortest_path_costs,
+            v_lanes,
+            column_potentials - min_value + shortest_path_costs,
             mask=update_column,
         )
 
