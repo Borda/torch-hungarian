@@ -12,7 +12,9 @@ Scope:
     current set of candidate columns is processed as a masked lane vector.
     Per-search state remains program-local. The row and column counts are compile-time
     constants. Kernel variants also depend on target, dtype, pointer alignment, warp count,
-    and output mode, including orientation for pair output. Batch size is not a compile key.
+    output mode, including orientation for pair output, and ``WIDE_OFFSETS``. Batch size
+    affects compilation through ``WIDE_OFFSETS``, allowing up to two binaries per shape
+    with the other compile keys fixed.
     Each program uses row offsets only when every finite subtraction is safe. Barriers order
     cross-lane workspace reads and writes for both one-warp and multi-warp launches. The
     traversal order reproduces the legacy CUDA and SciPy rectangular-LSAP algorithm.
@@ -87,6 +89,7 @@ def _linear_assignment_kernel(
     IS_FP64: tl.constexpr,
     WRITE_PAIRS: tl.constexpr,
     TALL: tl.constexpr,
+    WIDE_OFFSETS: tl.constexpr,
 ):
     """Solve one rectangular assignment problem in a single Triton program.
 
@@ -96,8 +99,9 @@ def _linear_assignment_kernel(
     the caller's tasks, so the output lists matched workers in their original
     order alongside their tasks.
     """
-    # int64, so the per-batch offsets below stay exact once a batch holds more than 2**31 elements.
-    batch_index = tl.program_id(0).to(tl.int64)
+    batch_index = tl.program_id(0)
+    if WIDE_OFFSETS:
+        batch_index = batch_index.to(tl.int64)
     lane = tl.arange(0, BLOCK_N)
     column_mask = lane < NUM_COLUMNS
     row_mask = lane < NUM_ROWS
@@ -398,6 +402,8 @@ def _solve(
     # all of it except the flag, which is the one element zeroed here.
     float_counts = (batch_size * rows, batch_size * columns, batch_size * rows)
     int_counts = (batch_size * rows, batch_size * columns, 1)
+    # Each pointer starts at its own section. Both pair outputs have the same count as col4row.
+    wide_offsets = max(batch_size * rows * columns, _padded(max(float_counts + int_counts))) >= 2**31
     float_bytes = _padded_total(float_counts) * cost.element_size()
     int_bytes = _padded_total(int_counts) * torch.int32.itemsize
     buffer = torch.empty(float_bytes + int_bytes, device=cost.device, dtype=torch.uint8)
@@ -424,6 +430,7 @@ def _solve(
         WRITE_PAIRS=pairs is not None,
         # Only the pair output reads `TALL`; passing it otherwise would compile a second binary for tall costs.
         TALL=tall and pairs is not None,
+        WIDE_OFFSETS=wide_offsets,
         num_warps=num_warps,
     )
     if validation != "off":
