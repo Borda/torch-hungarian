@@ -10,7 +10,7 @@
 
 </div>
 
-> **Disclaimer: project scope and credit.** `torch-hungarian` is a fork of [torch-linear-assignment](https://github.com/ivan-chai/torch-linear-assignment) kept for practical use: a solver that is fast on supported GPUs, safe on every other device, and stable enough to be wired into third-party packages and projects. It builds on the work of others and does not replace it. The idea, the original compiled CUDA implementation (`0.0.x`) and the public API are Ivan Karpukhin's, and the import name `torch_linear_assignment` is unchanged so existing code keeps working. The Triton reimplementation (`0.1.0+`), its GPU validation workflow and the benchmark harness are new work by the maintainer of this fork, [@Borda](https://github.com/Borda), who also contributed the Triton backend to the upstream project ([upstream pull request 33](https://github.com/ivan-chai/torch-linear-assignment/pull/33)). See [Credits and project scope](#credits-and-project-scope).
+> **Disclaimer: project scope and credit.** `torch-hungarian` is a fork of [torch-linear-assignment](https://github.com/ivan-chai/torch-linear-assignment) kept for practical use: a solver that is fast on supported GPUs, safe on every other device, and stable enough to be wired into third-party packages and projects. It builds on the work of others and does not replace it. The idea, the original compiled CUDA implementation (`0.0.x`) and the public API are Ivan Karpukhin's, and the import name `torch_linear_assignment` is unchanged so existing code keeps working. The Triton reimplementation (`v0.1.0+`), its GPU validation workflow and the benchmark harness are new work by the maintainer of this fork, [@Borda](https://github.com/Borda), who also contributed the Triton backend to the upstream project ([upstream pull request 33](https://github.com/ivan-chai/torch-linear-assignment/pull/33)). See [Credits and project scope](#credits-and-project-scope).
 
 ## At a glance
 
@@ -25,7 +25,7 @@
 
 ## Install
 
-Python 3.10 or newer is required. Install `0.2.0` or any newer release from PyPI:
+Python 3.10 or newer is required. Install `v0.2.0` or any newer release from PyPI:
 
 ```bash
 python -m pip install "torch-hungarian>=0.2.0"
@@ -52,7 +52,7 @@ No editable install, local CUDA compilation, or `--no-build-isolation` flag is n
 
 ### Release line and backends
 
-The active release line is `0.1.0+`. It uses Triton on validated Linux NVIDIA GPUs with compute capability 8.0 or newer and SciPy everywhere else. Unsupported CUDA inputs are solved by the SciPy CPU fallback and returned to the input device. The compiled CUDA extension belongs to the maintenance-only `0.0.x` line and is documented separately in [Legacy CUDA implementation (`0.0.x`)](#legacy-cuda-implementation-00x). If that backend needs a compatibility or correctness fix, the project can issue another `0.0.x` release without adopting the Triton overhaul.
+The active release line is `v0.1.0+`. It uses Triton on validated Linux NVIDIA GPUs with compute capability 8.0 or newer and SciPy everywhere else. Unsupported CUDA inputs are solved by the SciPy CPU fallback and returned to the input device. The compiled CUDA extension belongs to the maintenance-only `0.0.x` line and is documented separately in [Legacy CUDA implementation (`0.0.x`)](#legacy-cuda-implementation-00x). If that backend needs a compatibility or correctness fix, the project can issue another `0.0.x` release without adopting the Triton overhaul.
 
 ## Quick start
 
@@ -98,7 +98,7 @@ Minimising is the default. To maximise a score, pass `-score` as the cost. A cos
 
 ### Index pairs and validation modes
 
-Release `0.2.0` adds `batch_linear_assignment_indices(cost)`. Both tensors in the returned `(row_ind, col_ind)` pair are `torch.long`, live on the input's device, and have the fixed shape `(B, min(W, T))`. On Triton, building those pairs from the solver output adds no host reads.
+Release `v0.2.0` adds `batch_linear_assignment_indices(cost)`. Both tensors in the returned `(row_ind, col_ind)` pair are `torch.long`, live on the input's device, and have the fixed shape `(B, min(W, T))`. On Triton, building those pairs from the solver output adds no host reads.
 
 ```python
 from torch_linear_assignment import batch_linear_assignment_indices
@@ -172,7 +172,7 @@ Cost tensors have shape `(B, W, T)`: `B` independent problems, `W` workers (rows
 | ----------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `batch_linear_assignment(cost)`                             | `assignment`, a `torch.long` tensor of shape `(B, W)`: the task of each worker, or `-1` if the worker is unmatched                       | You want the per-worker view, as in the upstream project                                                                                                                                                                                         |
 | `assignment_to_indices(assignment)`                         | `(row_ind, col_ind)`, each `(B, K)` with `K` matches per problem                                                                         | You need SciPy-style pairs from an existing assignment. Synchronises with the host to size its output, so it cannot be captured in a CUDA graph. Raises `ValueError("Inconsistent matching sizes.")` if the problems have different match counts |
-| `batch_linear_assignment_indices(cost, *, validate="full")` | `(row_ind, col_ind)`, each `torch.long` on the input's device with fixed shape `(B, min(W, T))`; `row_ind` is sorted within each problem | You want pairs directly, in a training loop or a CUDA graph. Added in `0.2.0`                                                                                                                                                                    |
+| `batch_linear_assignment_indices(cost, *, validate="full")` | `(row_ind, col_ind)`, each `torch.long` on the input's device with fixed shape `(B, min(W, T))`; `row_ind` is sorted within each problem | You want pairs directly, in a training loop or a CUDA graph. Added in `v0.2.0`                                                                                                                                                                   |
 
 `validate` accepts `"full"` (default) and `"off"`, described under [Index pairs and validation modes](#index-pairs-and-validation-modes). `torch_linear_assignment.__version__` holds the installed version.
 
@@ -213,7 +213,7 @@ For checked Triton calls and SciPy-backed calls, `NaN` and `-inf` raise `ValueEr
 - **Large batches.** Per-batch offsets use 64-bit arithmetic, so a large batch no longer wraps its addresses at 2^31 elements.
 - **float32 accuracy with large offsets.** When every row's subtraction is exact, the Triton search subtracts each row's minimum, so float32 costs with a large common offset keep an assignment that matches SciPy's. A matrix with any row outside that condition uses the original search arithmetic.
 - **Autograd.** The returned assignment is integer and not differentiable. If you need gradients, index the cost with the returned pairs: `cost.gather(2, ...)` or advanced indexing keeps the graph.
-- **Pinning inside another project.** A package that depends on this one by an exact version does not receive newer releases until that pin is relaxed. RF-DETR 1.12.0 and 1.12.1 pin `torch-hungarian==0.1.0rc0` in their `train` extra. RF-DETR's `develop` branch has depended on the upstream `torch-linear-assignment` distribution since its pull request 1736, and both distributions provide the import `torch_linear_assignment`, so an environment can hold only one of them.
+- **Pinning inside another project.** A package that depends on this one by an exact version does not receive newer releases until that pin is relaxed. RF-DETR v1.12.0 and v1.12.1 pin `torch-hungarian==0.1.0rc0` in their `train` extra. RF-DETR's `develop` branch has depended on the upstream `torch-linear-assignment` distribution since its pull request 1736, and both distributions provide the import `torch_linear_assignment`, so an environment can hold only one of them.
 
 ## Performance
 
@@ -235,7 +235,7 @@ The `readme` preset ran through Modal with full validation (`validation=full`) a
 | H100 (first, cached) | 54.1 / 556.3 / 321.7 | 419.7 / 408.0 / 421.5       | 0.13x / 1.36x / 0.76x   |
 | H100 (warm)          | 52.1 / 554.1 / 324.3 | 0.9 / 5.8 / 2.0             | 57.9x / 95.5x / 162.2x  |
 
-Warm speedups over SciPy span `35.7x` to `162.2x` with exact assignment parity in every row. The three GPUs are an NVIDIA L4, an NVIDIA A100-SXM4-40GB and an NVIDIA H100 80GB HBM3. All six runs are GitHub Actions runs at commit `52e32fe`, the merge of the host-overhead pull request. The cached rows come from [L4 `46090230990`](https://github.com/Borda/torch-hungarian/actions/runs/46090230990), [A100 `46125879842`](https://github.com/Borda/torch-hungarian/actions/runs/46125879842) and [H100 `46090346243`](https://github.com/Borda/torch-hungarian/actions/runs/46090346243). The A100 cached run is a rerun, because the first attempt failed on a Modal rate limit before it measured anything. The records are source-bound JSONL. These runs predate the restored compile-time dimensions in pull request 14 (`9a0ea8a`), so `0.2.0` timings can differ.
+Warm speedups over SciPy span `35.7x` to `162.2x` with exact assignment parity in every row. The three GPUs are an NVIDIA L4, an NVIDIA A100-SXM4-40GB and an NVIDIA H100 80GB HBM3. All six runs are GitHub Actions runs at commit `52e32fe`, the merge of the host-overhead pull request. The cached rows come from [L4 `46090230990`](https://github.com/Borda/torch-hungarian/actions/runs/46090230990), [A100 `46125879842`](https://github.com/Borda/torch-hungarian/actions/runs/46125879842) and [H100 `46090346243`](https://github.com/Borda/torch-hungarian/actions/runs/46090346243). The A100 cached run is a rerun, because the first attempt failed on a Modal rate limit before it measured anything. The records are source-bound JSONL. These runs predate the restored compile-time dimensions in pull request 14 (`9a0ea8a`), so `v0.2.0` timings can differ.
 
 For example, the H100 run reports public API cached first-call medians of `469.2 / 505.8 / 498.8` ms and warm medians of `1.0 / 5.9 / 2.1` ms. The A100 run reports public API cached first-call medians of `474.9 / 487.0 / 474.6` ms and warm medians of `1.5 / 10.2 / 3.0` ms. The L4 run reports `1300.3 / 1310.8 / 1310.6` ms and `1.5 / 7.0 / 3.6` ms. All three runs report exact parity for every shape across five rounds.
 
@@ -265,7 +265,7 @@ The empty-cache column comes from GitHub Actions runs [`46090227529`](https://gi
 | NVIDIA H100 (`sm_90`)                    | Exact in all 18 rows (`52e32fe`)                                    | 348 pass, 5 skipped (`ed522be`)                                           |
 | NVIDIA RTX PRO 6000 Blackwell (`sm_120`) | Exact in all 30 cases (`eee95ffc`)                                  | `78/78` tests pass (`eee95ffc`)                                           |
 
-The latest recorded test runs are GitHub Actions runs `45293142742` (A10, A10G) and `45343270651` (H100), both at `ed522be`. They predate the compiled tests added since, so they do not cover the `0.2.0` commit. The 5 skipped tests are the 3 MPS tests, which need Apple hardware, and the 2 two-GPU tests, which need a second device and pass in the two-GPU leg. The suite has grown since the `78/78` runs, so the counts differ. The hosted test lane asks Modal for an L4 and accepts an A10 or L40S when no L4 is free, which is why the current runs name A10 hardware. The L4 and A100 test counts and the RTX PRO 6000 rows have not been re-run at the current commit.
+The latest recorded test runs are GitHub Actions runs `45293142742` (A10, A10G) and `45343270651` (H100), both at `ed522be`. They predate the compiled tests added since, so they do not cover the `v0.2.0` commit. The 5 skipped tests are the 3 MPS tests, which need Apple hardware, and the 2 two-GPU tests, which need a second device and pass in the two-GPU leg. The suite has grown since the `78/78` runs, so the counts differ. The hosted test lane asks Modal for an L4 and accepts an A10 or L40S when no L4 is free, which is why the current runs name A10 hardware. The L4 and A100 test counts and the RTX PRO 6000 rows have not been re-run at the current commit.
 
 <details>
 <summary><b>Historical author-run measurements (commit <code>eee95ffc</code>, 2026-08-20)</b></summary>
@@ -313,7 +313,7 @@ Every cold, warmup, and timed result must exactly match the promoted SciPy assig
 
 Each worker also records its imported dispatch module in `assignment_module_origin` and `assignment_module_sha256`. `benchmark_git_dirty` reports `clean`, `dirty`, or `unavailable` for the benchmark's source checkout, independently of any supplied revision. Package/dispatch hashes describe the worker's imported files, which can belong to a separately installed legacy distribution.
 
-The first Triton call may be slower because it includes cold compilation; measure cold compilation separately from warm execution. Do not generalize performance across GPU models or workloads. The active `0.1.0+` line requires the correctness, AMP/dtype, fallback, packaging, GPU, and warm-performance gates to pass on each advertised GPU class.
+The first Triton call may be slower because it includes cold compilation; measure cold compilation separately from warm execution. Do not generalize performance across GPU models or workloads. The active `v0.1.0+` line requires the correctness, AMP/dtype, fallback, packaging, GPU, and warm-performance gates to pass on each advertised GPU class.
 
 Do not publish a Triton-only timing as a speedup. Each performance report pairs the same seeded workload with its same-machine SciPy CPU baseline.
 
@@ -373,11 +373,11 @@ The command exits nonzero if any invocation fails exact parity. The JSONL file r
 
 ## Integrations
 
-**RF-DETR.** [RF-DETR](https://github.com/roboflow/rf-detr) 1.12.1 uses `batch_linear_assignment` in its CUDA matcher and converts the result to index pairs itself. Release `0.2.0` adds `batch_linear_assignment_indices`, which returns those pairs directly, so the conversion in RF-DETR's `_solve_to_indices` can be dropped. RF-DETR's own matching problems are small (300 queries per group, 1 to about 30 targets), so the fixed cost of a call matters more than the kernel loop; the `rfdetr` benchmark preset measures exactly those shapes.
+**RF-DETR.** [RF-DETR](https://github.com/roboflow/rf-detr) v1.12.1 uses `batch_linear_assignment` in its CUDA matcher and converts the result to index pairs itself. Release `v0.2.0` adds `batch_linear_assignment_indices`, which returns those pairs directly, so the conversion in RF-DETR's `_solve_to_indices` can be dropped. RF-DETR's own matching problems are small (300 queries per group, 1 to about 30 targets), so the fixed cost of a call matters more than the kernel loop; the `rfdetr` benchmark preset measures exactly those shapes.
 
 The notebook [`examples/rfdetr_integration.ipynb`](examples/rfdetr_integration.ipynb) shows how a training loop such as RF-DETR's moves from `batch_linear_assignment` plus its own index conversion to `batch_linear_assignment_indices`, checks that both return the same pairs, and times them on a GPU runtime.
 
-The test suite includes `tests/integrations/`, which compares RF-DETR 1.12.1's batched solve with its per-problem SciPy matcher at training shapes and, on a GPU, checks RF-DETR's CUDA matcher against the host matcher. Install those tests with `make install-rfdetr`; they are skipped when `rfdetr` is not installed, and `make test-rfdetr` fails instead when it is missing.
+The test suite includes `tests/integrations/`, which compares RF-DETR v1.12.1's batched solve with its per-problem SciPy matcher at training shapes and, on a GPU, checks RF-DETR's CUDA matcher against the host matcher. Install those tests with `make install-rfdetr`; they are skipped when `rfdetr` is not installed, and `make test-rfdetr` fails instead when it is missing.
 
 ## Development
 
@@ -393,7 +393,7 @@ make test            # unit tests (tests/unittests, benchmarks/_tests), runs any
 | `make install`            | Editable pure-source install                                                                                                                                                                                                           |
 | `make install-dev`        | `install` plus the test tooling                                                                                                                                                                                                        |
 | `make install-rfdetr`     | `install-dev` plus `rfdetr`, then verifies the checkout is the imported copy (its `torchvision` pin installs torch 2.8.0 over the local build; CI covers this install on Linux only, and other platforms need `RFDETR_ANY_PLATFORM=1`) |
-| `make install-legacy`     | Installs and verifies the exact PyPI `0.0.6` baseline, for cross-version benchmarks in a separate environment                                                                                                                          |
+| `make install-legacy`     | Installs and verifies the exact PyPI `v0.0.6` baseline, for cross-version benchmarks in a separate environment                                                                                                                         |
 | `make test`               | Unit tests (`tests/unittests`, `benchmarks/_tests`)                                                                                                                                                                                    |
 | `make test-rfdetr`        | RF-DETR integration tests; fails if `rfdetr` is missing                                                                                                                                                                                |
 | `make validate-cpu`       | `install-dev` and `test`; runs anywhere                                                                                                                                                                                                |
@@ -423,7 +423,7 @@ The runner, the GPU fallback rules, the required secrets and the cost notes are 
 
 ## Legacy CUDA implementation (`0.0.x`)
 
-Release `0.0.6` contains the frozen, compiled plain-CUDA implementation. It is not the active default and should be pinned only when that legacy GPU path is explicitly required, including T4 (`sm_75`) execution:
+Release `v0.0.6` contains the frozen, compiled plain-CUDA implementation. It is not the active default and should be pinned only when that legacy GPU path is explicitly required, including T4 (`sm_75`) execution:
 
 ```bash
 python -m pip install "torch-linear-assignment==0.0.6"
@@ -431,11 +431,11 @@ python -m pip install "torch-linear-assignment==0.0.6"
 
 The extension needs a compatible CUDA build environment and must include `sm_75`; the project does not promise a portable T4 wheel. Pinning it is also workload-dependent: in the recorded T4 comparison, SciPy was faster through batch 50, while legacy CUDA was materially faster for the tested batch-208 transpose and direct cases.
 
-This fork carries no CUDA sources, so the legacy kernel can only be measured from its published `0.0.x` distribution; the sources remain in the upstream project and in this repository's history. In a separate baseline environment, `make install-legacy` installs the exact PyPI `0.0.6` baseline and fails if the checkout shadows that installed distribution. `make benchmark` then runs a copy of `benchmarks/benchmark.py` from outside the checkout, so the cross-version measurement targets the installed public CUDA backend rather than the working tree. Pair those results with the same shapes, dtypes, seed, GPU, and validation mode from the current Triton run.
+This fork carries no CUDA sources, so the legacy kernel can only be measured from its published `0.0.x` distribution; the sources remain in the upstream project and in this repository's history. In a separate baseline environment, `make install-legacy` installs the exact PyPI `v0.0.6` baseline and fails if the checkout shadows that installed distribution. `make benchmark` then runs a copy of `benchmarks/benchmark.py` from outside the checkout, so the cross-version measurement targets the installed public CUDA backend rather than the working tree. Pair those results with the same shapes, dtypes, seed, GPU, and validation mode from the current Triton run.
 
 The following author-run batch-208 FP32 comparison uses the same `transpose / square / direct` ordering as the main table. Ratios above `1.0x` mean Triton is faster; values are rounded to one decimal, and `~` marks ratios derived from separately displayed legacy and current-package timings.
 
-| GPU / timing             | Legacy 0.0.6 (ms)    | Triton (ms)      | Legacy / Triton          |
+| GPU / timing             | Legacy v0.0.6 (ms)   | Triton (ms)      | Legacy / Triton          |
 | ------------------------ | -------------------- | ---------------- | ------------------------ |
 | T4 (first, shared)       | 37.0 / 879.5 / 273.9 | —                | —                        |
 | T4 (warm)                | 37.7 / 738.6 / 272.6 | —                | —                        |
@@ -448,11 +448,11 @@ The following author-run batch-208 FP32 comparison uses the same `transpose / sq
 | RTX 6000 (first, shared) | 35.4 / 607.1 / 248.0 | 0.7 / 5.5 / 2.2  | ~50.6x / 110.4x / 112.7x |
 | RTX 6000 (warm)          | 35.4 / 607.6 / 249.3 | 0.5 / 5.4 / 2.2  | ~70.8x / 112.5x / 113.3x |
 
-Triton is faster in all 30 paired warm cases on each measured supported GPU; the weakest displayed ratio is about `27.8x`. T4 has no Triton timing because it is below the supported compute capability, and the legacy `0.0.6` baseline has not been run on H100, so its rows there stay `?`. The `first, shared` caveat from the historical measurements above applies equally here.
+Triton is faster in all 30 paired warm cases on each measured supported GPU; the weakest displayed ratio is about `27.8x`. T4 has no Triton timing because it is below the supported compute capability, and the legacy `v0.0.6` baseline has not been run on H100, so its rows there stay `?`. The `first, shared` caveat from the historical measurements above applies equally here.
 
 ## Credits and project scope
 
-The original project was written by Ivan Karpukhin and is published upstream as [ivan-chai/torch-linear-assignment](https://github.com/ivan-chai/torch-linear-assignment); the idea, the public API and the `0.0.x` compiled CUDA line remain his work. This fork continues the project as [Borda/torch-hungarian](https://github.com/Borda/torch-hungarian), maintained by [@Borda](https://github.com/Borda), who implemented the `0.1.0+` pure-source Triton backend, the GPU validation workflow, and the benchmark revamp, and who contributed the Triton backend to the upstream project ([upstream pull request 33](https://github.com/ivan-chai/torch-linear-assignment/pull/33)).
+The original project was written by Ivan Karpukhin and is published upstream as [ivan-chai/torch-linear-assignment](https://github.com/ivan-chai/torch-linear-assignment); the idea, the public API and the `0.0.x` compiled CUDA line remain his work. This fork continues the project as [Borda/torch-hungarian](https://github.com/Borda/torch-hungarian), maintained by [@Borda](https://github.com/Borda), who implemented the `v0.1.0+` pure-source Triton backend, the GPU validation workflow, and the benchmark revamp, and who contributed the Triton backend to the upstream project ([upstream pull request 33](https://github.com/ivan-chai/torch-linear-assignment/pull/33)).
 
 The aim of this fork is practical: a solver that is fast where the hardware allows, correct everywhere, and easy to connect to third-party packages and projects. It is not an attempt to take credit for or to replace the original work, and the import name stays `torch_linear_assignment` so that code written against the upstream project keeps working.
 
