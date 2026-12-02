@@ -718,7 +718,12 @@ def test_batch_linear_assignment_compiled_reports_invalid_entries_before_infeasi
 @pytest.mark.parametrize(
     ("rows", "block_n", "expected"),
     [
-        pytest.param(30, 512, 1, id="matcher-shape-few-rows"),
+        pytest.param(30, 512, 4, id="matcher-shape-few-rows"),
+        pytest.param(4, 512, 1, id="below-few-rows-threshold"),
+        pytest.param(5, 512, 4, id="at-few-rows-lower-threshold"),
+        pytest.param(32, 512, 4, id="at-few-rows-upper-threshold"),
+        pytest.param(33, 512, 1, id="above-few-rows-threshold"),
+        pytest.param(30, 128, 1, id="few-rows-narrow"),
         pytest.param(300, 32, 1, id="matcher-shape-narrow"),
         pytest.param(300, 256, 1, id="below-block-threshold"),
         pytest.param(127, 512, 1, id="below-row-threshold"),

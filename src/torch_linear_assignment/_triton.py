@@ -359,16 +359,21 @@ def _sections(buffer: torch.Tensor, counts: tuple[int, ...]) -> list[torch.Tenso
     return sections
 
 
-# Use more lanes for wide, tall-enough solver shapes. RF-DETR's small solver row
-# counts keep its launches on one warp.
+# Use more lanes for wide, tall-enough solver shapes, and for RF-DETR-sized row counts on wide
+# problems: a launch sweep found four warps faster than one at 5 to 32 rows, and slower at 60.
 _MULTI_WARP_COUNT = 4
 _MULTI_WARP_MIN_BLOCK = 512
 _MULTI_WARP_MIN_ROWS = 128
+_FEW_ROWS_MIN_BLOCK = 256
+_FEW_ROWS_MIN_ROWS = 5
+_FEW_ROWS_MAX_ROWS = 32
 
 
 def _warp_count(rows: int, block_n: int) -> int:
-    """Pick the warp count for a solver shape: several warps only for wide, tall-enough problems."""
+    """Pick the warp count for a solver shape: several warps for wide problems with 5 to 32 or 128 or more rows."""
     if block_n >= _MULTI_WARP_MIN_BLOCK and rows >= _MULTI_WARP_MIN_ROWS:
+        return _MULTI_WARP_COUNT
+    if block_n >= _FEW_ROWS_MIN_BLOCK and _FEW_ROWS_MIN_ROWS <= rows <= _FEW_ROWS_MAX_ROWS:
         return _MULTI_WARP_COUNT
     return 1
 
