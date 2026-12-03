@@ -131,17 +131,14 @@ def test_build_passes_keeps_each_preset_and_its_runs_in_order() -> None:
         pytest.param(
             "Benchmark cases: 2/12\n", 66, "A/B pass 4/6 (wide, reference) · Benchmark cases: 56/66\n", 2, id="known"
         ),
-        pytest.param(
-            "Benchmark cases: 2/12\n", None, "A/B pass 4/6 (wide, reference) · Benchmark cases: 2/12\n", 2, id="unknown"
-        ),
         pytest.param(" warning with spaces \r\n", 66, " warning with spaces \r\n", None, id="diagnostic"),
         pytest.param("Benchmark cases: 2/12 retrying\n", 66, "Benchmark cases: 2/12 retrying\n", None, id="extra-text"),
     ],
 )
 def test_rewrite_progress_only_changes_exact_case_lines(
-    line: str, total_cases: int | None, expected: str, completed: int | None
+    line: str, total_cases: int, expected: str, completed: int | None
 ) -> None:
-    """Use global counts when known and keep other child messages intact."""
+    """Number exact case lines against the global total and keep other child messages intact."""
     assert ab._rewrite_progress(line, 4, 6, "wide", "reference", 54, total_cases) == (expected, completed)
 
 
@@ -687,6 +684,7 @@ def _fake_session(monkeypatch: pytest.MonkeyPatch, candidate: dict[str, dict[tup
     """
     monkeypatch.setattr(ab.subprocess, "run", lambda command, **kwargs: subprocess.CompletedProcess(command, 0, ""))
     monkeypatch.setattr(ab, "check_benchmark_compatibility", lambda repo, run, presets: None)
+    monkeypatch.setattr(ab, "_count_cases", lambda repo, run, preset, rounds: len(ab.PRESET_SHAPES[preset]) * rounds)
 
     def run_preset(repo: Path, run: object, preset: str, rounds: int, output: Path, rewrite_stderr=None) -> None:
         shapes = candidate[preset] if run.revision == CANDIDATE else dict.fromkeys(ab.PRESET_SHAPES[preset], 1.0)
@@ -717,7 +715,6 @@ def _main(tmp_path: Path, presets: str, *extra_args: str) -> int:
     ("wide_count", "reference_count", "expected_counts"),
     [
         pytest.param(12, 54, ["54/198", "108/198", "162/198", "174/198", "186/198", "198/198"], id="known"),
-        pytest.param(None, 54, ["54/54"] * 3 + ["12/12"] * 3, id="unknown"),
         pytest.param(12, 53, ["53/198", "107/198", "161/198", "173/198", "185/198", "197/198"], id="older-workload"),
     ],
 )
@@ -725,11 +722,11 @@ def test_main_numbers_the_flat_session_and_keeps_verdict_output(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    wide_count: int | None,
+    wide_count: int,
     reference_count: int,
     expected_counts: list[str],
 ) -> None:
-    """The second preset continues the global count, or all passes use local counts if a probe fails."""
+    """The second preset continues one global count against a total known before the first pass."""
     _fake_session(monkeypatch, {preset: dict.fromkeys(ab.PRESET_SHAPES[preset], 0.88) for preset in ab.PRESETS})
     write_records = ab.run_preset
     probes = []
@@ -761,6 +758,19 @@ def test_main_numbers_the_flat_session_and_keeps_verdict_output(
         f"A/B pass {index}/6 ({preset}, {label}) · Benchmark cases: {count}"
         for index, ((preset, label), count) in enumerate(zip(names, expected_counts, strict=True), start=1)
     ]
+
+
+def test_main_refuses_to_start_when_the_candidate_cannot_report_a_case_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One global count needs every preset's size up front, so no pass starts without it."""
+    _fake_session(monkeypatch, {preset: dict.fromkeys(ab.PRESET_SHAPES[preset], 0.88) for preset in ab.PRESETS})
+    passes = []
+    monkeypatch.setattr(ab, "_count_cases", lambda repo, run, preset, rounds: 54 if preset == "rfdetr" else None)
+    monkeypatch.setattr(ab, "run_preset", lambda *args: passes.append(args))
+    with pytest.raises(ValueError, match="wide.*--count-cases"):
+        _main(tmp_path, "rfdetr,wide")
+    assert passes == []
 
 
 @pytest.mark.parametrize(

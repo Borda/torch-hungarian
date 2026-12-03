@@ -469,15 +469,15 @@ def _rewrite_progress(
     preset: str,
     label: str,
     completed_before: int,
-    total_cases: int | None,
+    total_cases: int,
 ) -> tuple[str, int | None]:
-    """Format exact case progress lines and return their child-local completion count."""
-    match = re.fullmatch(r"Benchmark cases: ([0-9]+)/([0-9]+)(\r?\n)?", line)
+    """Number exact case progress lines against the session total and return their child-local completion count."""
+    match = re.fullmatch(r"Benchmark cases: ([0-9]+)/[0-9]+(\r?\n)?", line)
     if match is None:
         return line, None
-    child_done, child_total, ending = match.groups()
+    child_done, ending = match.groups()
     completed = int(child_done)
-    counts = f"{child_done}/{child_total}" if total_cases is None else f"{completed_before + completed}/{total_cases}"
+    counts = f"{completed_before + completed}/{total_cases}"
     return (
         f"A/B pass {pass_number}/{pass_total} ({preset}, {label}) · Benchmark cases: {counts}{ending or ''}",
         completed,
@@ -631,8 +631,13 @@ def main(argv: list[str] | None = None) -> int:
 
         passes = _build_passes(presets, runs)
         case_counts = {preset: _count_cases(repo, runs[1], preset, arguments.process_rounds) for preset in presets}
-        known_counts = [count for count in case_counts.values() if count is not None]
-        total_cases = len(runs) * sum(known_counts) if len(known_counts) == len(presets) else None
+        unreported = [preset for preset, count in case_counts.items() if count is None]
+        if unreported:
+            raise ValueError(
+                f"the candidate benchmark cannot report its case count for {', '.join(unreported)}; "
+                "compare a candidate whose benchmark supports --count-cases"
+            )
+        total_cases = len(runs) * sum(count or 0 for count in case_counts.values())
         completed_before = 0
         preset_records = []
         for pass_number, (preset, index, run) in enumerate(passes, start=1):
