@@ -400,8 +400,8 @@ def _checkout_benchmark(repo: Path, run: Run) -> dict[str, str]:
     return environment
 
 
-def check_benchmark_compatibility(repo: Path, run: Run, presets: list[str]) -> None:
-    """Check each revision can produce this comparison's evidence before starting measurements."""
+def check_benchmark_compatibility(repo: Path, run: Run, presets: list[str]) -> bool:
+    """Check the measurement CLI and report whether it supports counting cases."""
     environment = _checkout_benchmark(repo, run)
     script = benchmark_script(repo)
     prefix = f"{run.label} {run.revision} has an incompatible benchmark"
@@ -428,6 +428,7 @@ def check_benchmark_compatibility(repo: Path, run: Run, presets: list[str]) -> N
     choices = re.search(r"--preset(?:[ =]+)\{([^}]+)\}", help_result.stdout)
     if choices and (unsupported := set(presets) - set(choices[1].split(","))):
         raise ValueError(f"{prefix}: unsupported presets {', '.join(sorted(unsupported))}")
+    return "--count-cases" in available
 
 
 def _preset_options(preset: str, rounds: int) -> list[str]:
@@ -441,21 +442,37 @@ def _preset_options(preset: str, rounds: int) -> list[str]:
     ]
 
 
-def _count_cases(repo: Path, candidate: Run, preset: str, rounds: int) -> int | None:
-    """Read the candidate's workload size if its benchmark supports the count-only CLI."""
+def _count_cases(repo: Path, run: Run, preset: str, rounds: int, *, has_count_option: bool) -> int | None:
+    """Count a revision's workload without launching its measurement loop."""
     try:
-        environment = _checkout_benchmark(repo, candidate)
+        environment = _checkout_benchmark(repo, run)
+        script = benchmark_script(repo)
+        command = [script, "--count-cases"]
+        if not has_count_option:
+            # Older revisions expose the case matrix but only run measurements from the script entry point.
+            command = [
+                "-c",
+                (
+                    "import runpy, sys\n"
+                    "from pathlib import Path\n"
+                    "sys.argv = sys.argv[1:]\n"
+                    "sys.path[0] = str(Path(sys.argv[0]).resolve().parent)\n"
+                    "benchmark = runpy.run_path(sys.argv[0])\n"
+                    "print(len(benchmark['_case_matrix'](benchmark['_arguments']())))"
+                ),
+                script,
+            ]
         result = subprocess.run(
-            [sys.executable, benchmark_script(repo), "--count-cases", *_preset_options(preset, rounds)],
+            [sys.executable, *command, *_preset_options(preset, rounds)],
             cwd=repo,
             env=environment,
             capture_output=True,
-            text=True,
-            errors="replace",
             check=False,
         )
-        stdout = result.stdout.strip()
-        if result.returncode or not re.fullmatch(r"[0-9]+", stdout):
+        if result.returncode:
+            return None
+        stdout = result.stdout.decode("utf-8").strip()
+        if not re.fullmatch(r"[0-9]+", stdout):
             return None
         return int(stdout) or None
     except (OSError, ValueError, subprocess.CalledProcessError):
@@ -626,18 +643,30 @@ def main(argv: list[str] | None = None) -> int:
         directory = Path(scratch)
         repo = directory / "repo"
         subprocess.run(["git", "clone", "-q", arguments.repo_url, str(repo)], check=True)
-        for run in runs[:-1]:
-            check_benchmark_compatibility(repo, run, presets)
+        count_options = {}
+        for run in runs:
+            if run.revision not in count_options:
+                count_options[run.revision] = check_benchmark_compatibility(repo, run, presets)
+        candidate = runs[1]
+        if not count_options[candidate.revision]:
+            raise ValueError(f"the candidate benchmark at {candidate.revision} must support --count-cases")
 
         passes = _build_passes(presets, runs)
-        case_counts = {preset: _count_cases(repo, runs[1], preset, arguments.process_rounds) for preset in presets}
-        unreported = [preset for preset, count in case_counts.items() if count is None]
-        if unreported:
-            raise ValueError(
-                f"the candidate benchmark cannot report its case count for {', '.join(unreported)}; "
-                "compare a candidate whose benchmark supports --count-cases"
+        case_counts = {}
+        for preset, _, run in passes:
+            key = preset, run.revision
+            if key in case_counts:
+                continue
+            count = _count_cases(
+                repo, run, preset, arguments.process_rounds, has_count_option=count_options[run.revision]
             )
-        total_cases = len(runs) * sum(count or 0 for count in case_counts.values())
+            if count is None:
+                method = "--count-cases" if count_options[run.revision] else "historical case enumeration"
+                raise ValueError(
+                    f"the {run.label} benchmark at {run.revision} cannot count {preset} cases using {method}"
+                )
+            case_counts[key] = count
+        total_cases = sum(case_counts[preset, run.revision] for preset, _, run in passes)
         completed_before = 0
         preset_records = []
         for pass_number, (preset, index, run) in enumerate(passes, start=1):
@@ -658,7 +687,7 @@ def main(argv: list[str] | None = None) -> int:
                 _archive_pass(combined, output, run, preset, error)
                 raise
             _archive_pass(combined, output, run, preset, None)
-            completed_before += completed if completed is not None else (case_counts[preset] or 0)
+            completed_before += completed if completed is not None else case_counts[preset, run.revision]
             preset_records.append(records)
 
             # Finish each preset's comparisons before the next preset can fail or start measuring.

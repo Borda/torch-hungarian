@@ -428,15 +428,15 @@ def test_run_preset_checks_out_the_revision_and_runs_from_its_own_source(
 @pytest.mark.parametrize(
     ("returncode", "stdout", "expected"),
     [
-        pytest.param(0, "54\n", 54, id="count"),
-        pytest.param(2, "54\n", None, id="old-cli"),
-        pytest.param(0, "54\n12\n", None, id="multiple-integers"),
-        pytest.param(0, "count: 54\n", None, id="diagnostics"),
-        pytest.param(0, "0\n", None, id="zero"),
+        pytest.param(0, b"54\n", 54, id="count"),
+        pytest.param(2, b"54\n", None, id="old-cli"),
+        pytest.param(0, b"54\n12\n", None, id="multiple-integers"),
+        pytest.param(0, b"count: 54\n", None, id="diagnostics"),
+        pytest.param(0, b"0\n", None, id="zero"),
     ],
 )
 def test_case_count_uses_candidate_cli_and_accepts_only_positive_integer(
-    tmp_path: Path, returncode: int, stdout: str, expected: int | None
+    tmp_path: Path, returncode: int, stdout: bytes, expected: int | None
 ) -> None:
     """Probe with the same workload selectors and import environment as a measured pass."""
     candidate = ab.Run("candidate", CANDIDATE)
@@ -446,7 +446,7 @@ def test_case_count_uses_candidate_cli_and_accepts_only_positive_integer(
         patch.object(ab.subprocess, "run", autospec=True) as runner,
     ):
         runner.return_value = subprocess.CompletedProcess([], returncode, stdout=stdout)
-        assert ab._count_cases(tmp_path, candidate, "rfdetr", 3) == expected
+        assert ab._count_cases(tmp_path, candidate, "rfdetr", 3, has_count_option=True) == expected
     checkout.assert_called_once_with(tmp_path, candidate)
     assert runner.call_args.args[0] == [
         sys.executable,
@@ -460,6 +460,30 @@ def test_case_count_uses_candidate_cli_and_accepts_only_positive_integer(
     ]
     assert runner.call_args.kwargs["cwd"] == tmp_path
     assert runner.call_args.kwargs["env"] is environment
+
+
+def test_case_count_runs_a_historical_matrix_without_measuring(tmp_path: Path) -> None:
+    """A historical script uses its normal sibling imports without entering the main block."""
+    script = tmp_path / "tests" / "benchmark.py"
+    script.parent.mkdir()
+    (script.parent / "preset_cases.py").write_text("SHAPES_PER_ROUND = 4\n", encoding="utf-8")
+    script.write_text(
+        "import sys\n"
+        "from preset_cases import SHAPES_PER_ROUND\n"
+        "def _arguments():\n"
+        "    assert sys.argv[1:] == ['--preset=wide', '--backends=public_cuda', '--validation-modes=full',"
+        " '--dtypes=float32', '--process-rounds=3']\n"
+        "    return int(sys.argv[-1].split('=')[1])\n"
+        "def _case_matrix(rounds):\n"
+        "    return list(range(SHAPES_PER_ROUND * rounds))\n"
+        "if __name__ == '__main__':\n"
+        "    raise SystemExit('measurement started')\n",
+        encoding="utf-8",
+    )
+    reference = ab.Run("reference", REFERENCE)
+    with patch.object(ab, "_checkout_benchmark", autospec=True, return_value=os.environ.copy()) as checkout:
+        assert ab._count_cases(tmp_path, reference, "wide", 3, has_count_option=False) == 12
+    checkout.assert_called_once_with(tmp_path, reference)
 
 
 def test_run_preset_forwards_both_streams_and_drains_stderr_on_failure(
@@ -683,8 +707,12 @@ def _fake_session(monkeypatch: pytest.MonkeyPatch, candidate: dict[str, dict[tup
     shapes and medians in ``candidate`` for each preset.
     """
     monkeypatch.setattr(ab.subprocess, "run", lambda command, **kwargs: subprocess.CompletedProcess(command, 0, ""))
-    monkeypatch.setattr(ab, "check_benchmark_compatibility", lambda repo, run, presets: None)
-    monkeypatch.setattr(ab, "_count_cases", lambda repo, run, preset, rounds: len(ab.PRESET_SHAPES[preset]) * rounds)
+    monkeypatch.setattr(ab, "check_benchmark_compatibility", lambda repo, run, presets: True)
+    monkeypatch.setattr(
+        ab,
+        "_count_cases",
+        lambda repo, run, preset, rounds, *, has_count_option: len(ab.PRESET_SHAPES[preset]) * rounds,
+    )
 
     def run_preset(repo: Path, run: object, preset: str, rounds: int, output: Path, rewrite_stderr=None) -> None:
         shapes = candidate[preset] if run.revision == CANDIDATE else dict.fromkeys(ab.PRESET_SHAPES[preset], 1.0)
@@ -712,17 +740,17 @@ def _main(tmp_path: Path, presets: str, *extra_args: str) -> int:
 
 
 @pytest.mark.parametrize(
-    ("wide_count", "reference_count", "expected_counts"),
+    ("reference_count", "expected_counts"),
     [
-        pytest.param(12, 54, ["54/198", "108/198", "162/198", "174/198", "186/198", "198/198"], id="known"),
-        pytest.param(12, 53, ["53/198", "107/198", "161/198", "173/198", "185/198", "197/198"], id="older-workload"),
+        pytest.param(54, ["54/198", "108/198", "162/198", "174/198", "186/198", "198/198"], id="known"),
+        pytest.param(53, ["53/196", "107/196", "160/196", "172/196", "184/196", "196/196"], id="smaller-workload"),
+        pytest.param(55, ["55/200", "109/200", "164/200", "176/200", "188/200", "200/200"], id="larger-workload"),
     ],
 )
 def test_main_numbers_the_flat_session_and_keeps_verdict_output(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    wide_count: int,
     reference_count: int,
     expected_counts: list[str],
 ) -> None:
@@ -732,21 +760,27 @@ def test_main_numbers_the_flat_session_and_keeps_verdict_output(
     probes = []
     totals = {"rfdetr": 54, "wide": 12}
 
-    def count_cases(repo, run, preset, rounds):
-        probes.append((run, preset, rounds))
-        return totals[preset] if preset == "rfdetr" else wide_count
+    def count_cases(repo, run, preset, rounds, *, has_count_option):
+        probes.append((run, preset, rounds, has_count_option))
+        return reference_count if preset == "rfdetr" and run.revision == REFERENCE else totals[preset]
 
     def run_preset(repo, run, preset, rounds, output, rewrite_stderr):
-        assert probes == [(ab.Run("candidate", CANDIDATE), name, ROUNDS) for name in ab.PRESETS]
-        count = reference_count if (preset, run.label) == ("rfdetr", "reference") else totals[preset]
+        count = reference_count if preset == "rfdetr" and run.revision == REFERENCE else totals[preset]
         line, completed = rewrite_stderr(f"Benchmark cases: {count}/{count}\n")
         sys.stderr.write(line)
         write_records(repo, run, preset, rounds, output, rewrite_stderr)
         return completed
 
+    monkeypatch.setattr(ab, "check_benchmark_compatibility", lambda repo, run, presets: run.revision == CANDIDATE)
     monkeypatch.setattr(ab, "_count_cases", count_cases)
     monkeypatch.setattr(ab, "run_preset", run_preset)
     assert _main(tmp_path, "rfdetr,wide") == 0
+    assert probes == [
+        (ab.Run("reference", REFERENCE), "rfdetr", ROUNDS, False),
+        (ab.Run("candidate", CANDIDATE), "rfdetr", ROUNDS, True),
+        (ab.Run("reference", REFERENCE), "wide", ROUNDS, False),
+        (ab.Run("candidate", CANDIDATE), "wide", ROUNDS, True),
+    ]
 
     stdout, stderr = capsys.readouterr()
     assert stdout == (tmp_path / "benchmark-ab.txt").read_text()
@@ -766,7 +800,13 @@ def test_main_refuses_to_start_when_the_candidate_cannot_report_a_case_count(
     """One global count needs every preset's size up front, so no pass starts without it."""
     _fake_session(monkeypatch, {preset: dict.fromkeys(ab.PRESET_SHAPES[preset], 0.88) for preset in ab.PRESETS})
     passes = []
-    monkeypatch.setattr(ab, "_count_cases", lambda repo, run, preset, rounds: 54 if preset == "rfdetr" else None)
+    monkeypatch.setattr(
+        ab,
+        "_count_cases",
+        lambda repo, run, preset, rounds, *, has_count_option: (
+            54 if preset == "rfdetr" or run.revision == REFERENCE else None
+        ),
+    )
     monkeypatch.setattr(ab, "run_preset", lambda *args: passes.append(args))
     with pytest.raises(ValueError, match="wide.*--count-cases"):
         _main(tmp_path, "rfdetr,wide")
