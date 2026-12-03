@@ -149,8 +149,15 @@ AB_PRESET = "ab"
 #: The comparison runs three passes of two presets in fresh processes, so it gets more time than one preset.
 AB_TIMEOUT_SECONDS = 4 * 3600
 
-#: Tuning the comparison accepts; the revisions and presets are fixed by the lane.
-_AB_ALLOWED_ARGUMENTS = {"--process-rounds", "--gain-threshold", "--guard", "--extra-candidates", "--presets"}
+#: Tuning the comparison accepts; the reference and primary candidate come from the lane.
+_AB_ALLOWED_ARGUMENTS = {
+    "--process-rounds",
+    "--gain-threshold",
+    "--gain-presets",
+    "--guard",
+    "--extra-candidates",
+    "--presets",
+}
 
 _SEPARATOR = "=" * 80
 
@@ -504,7 +511,8 @@ def run_revision_ab(reference: str, candidate: str, benchmark_args: str = "") ->
     Args:
         reference: Full 40-character commit to compare against.
         candidate: Full 40-character commit under test.
-        benchmark_args: Tuning for the comparison, limited to :data:`_AB_ALLOWED_ARGUMENTS`.
+        benchmark_args: Comparison options ``--process-rounds``, ``--gain-threshold``, ``--gain-presets``,
+            ``--guard``, ``--extra-candidates``, and ``--presets``.
 
     Returns:
         The exit code, the success flag, every record as JSONL in ``pytest_output``, the ratio tables and
@@ -601,7 +609,7 @@ def _dispatch_revision_ab(reference: str, benchmark_args: str) -> None:
 
     Args:
         reference: Full 40-character commit to compare the checked-out commit against.
-        benchmark_args: Tuning for the comparison, such as ``--process-rounds 3``.
+        benchmark_args: Tuning for the comparison, such as ``--gain-presets wide``.
     """
     _require_single_benchmark_gpu()
     candidate = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=False).stdout.strip()
@@ -663,7 +671,7 @@ def main(
         min_devices: How many eligible CUDA devices the run requires.
         benchmark_preset: Run this benchmark preset instead of pytest; one of
             :data:`BENCHMARK_PRESETS`, or ``ab`` to compare revisions.
-        benchmark_args: Extra benchmark arguments, used with ``benchmark_preset``.
+        benchmark_args: Extra benchmark arguments, such as ``--gain-presets wide`` for the ``ab`` preset.
         ab_reference: Full commit the ``ab`` preset compares the checked-out commit against.
 
     Examples:

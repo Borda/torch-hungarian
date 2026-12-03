@@ -272,7 +272,10 @@ def test_format_comparison_lists_shapes_summary_and_verdict() -> None:
     """The text a reader sees names every shape, the median, the worst ratio and the verdict."""
     text = ab.format_comparison(_comparison("rfdetr", 0.88), 0.90, 1.03)
     assert "52 x 300 x 2" in text and "624 x 300 x 30" in text
-    assert "median" in text and "worst" in text and "PASS: rfdetr" in text
+    assert "median" in text and "worst" in text
+    assert text.splitlines()[-1] == (
+        "PASS: rfdetr median ratio 0.880 (gain 12.0%, needs at most 0.90 and more than the drift 0.0%)"
+    )
 
 
 def test_parse_arguments_requires_full_commits() -> None:
@@ -281,12 +284,15 @@ def test_parse_arguments_requires_full_commits() -> None:
         ab.parse_arguments(["--reference=abc1234", f"--candidate={CANDIDATE}"])
     arguments = ab.parse_arguments([f"--reference={REFERENCE}", f"--candidate={CANDIDATE}"])
     assert arguments.process_rounds == 3 and arguments.presets == ("rfdetr", "wide")
+    assert arguments.gain_presets == ("rfdetr",)
 
 
 def test_parse_arguments_selects_one_gated_preset() -> None:
     """A run may compare a subset of the gated presets."""
-    arguments = ab.parse_arguments([f"--reference={REFERENCE}", f"--candidate={CANDIDATE}", "--presets=wide"])
-    assert arguments.presets == ("wide",)
+    arguments = ab.parse_arguments(
+        [f"--reference={REFERENCE}", f"--candidate={CANDIDATE}", "--presets=wide", "--gain-presets=wide"]
+    )
+    assert arguments.presets == arguments.gain_presets == ("wide",)
 
 
 @pytest.mark.parametrize(
@@ -307,6 +313,29 @@ def test_parse_arguments_rejects_presets_that_cannot_reach_a_verdict(
         ab.parse_arguments([f"--reference={REFERENCE}", f"--candidate={CANDIDATE}", f"--presets={presets}"])
     assert raised.value.code == 2
     assert "--presets" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("selection", "message"),
+    [
+        pytest.param(("--gain-presets=",), "must name at least one preset", id="empty"),
+        pytest.param(("--gain-presets=,",), "must name at least one preset", id="only-separators"),
+        pytest.param(("--gain-presets=wide,wide",), "names a preset more than once", id="duplicate"),
+        pytest.param(("--gain-presets=wide,readme",), "unsupported: readme", id="unknown"),
+        pytest.param(("--presets=rfdetr", "--gain-presets=wide"), "not in --presets: wide", id="not-run"),
+        pytest.param(("--presets=wide",), "not in --presets: rfdetr", id="default-not-run"),
+    ],
+)
+def test_parse_arguments_rejects_invalid_gain_presets(
+    selection: tuple[str, ...], message: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Only a nonempty selection of distinct presets in the run can be gated on gains."""
+    with pytest.raises(SystemExit) as raised:
+        ab.parse_arguments([f"--reference={REFERENCE}", f"--candidate={CANDIDATE}", *selection])
+    assert raised.value.code == 2
+    error = capsys.readouterr().err
+    assert "error: --gain-presets" in error
+    assert message in error
 
 
 @pytest.mark.parametrize(
@@ -564,10 +593,16 @@ def _fake_session(monkeypatch: pytest.MonkeyPatch, candidate: dict[str, dict[tup
     monkeypatch.setattr(ab, "run_preset", run_preset)
 
 
-def _main(tmp_path: Path, presets: str) -> int:
+def _main(tmp_path: Path, presets: str, *extra_args: str) -> int:
     """Run the whole comparison on the faked session and return its exit code."""
     return ab.main(
-        [f"--reference={REFERENCE}", f"--candidate={CANDIDATE}", f"--presets={presets}", f"--output-dir={tmp_path}"]
+        [
+            f"--reference={REFERENCE}",
+            f"--candidate={CANDIDATE}",
+            f"--presets={presets}",
+            f"--output-dir={tmp_path}",
+            *extra_args,
+        ]
     )
 
 
@@ -578,18 +613,66 @@ def test_main_keeps_a_measured_verdict_successful(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ratio: float, verdict: str
 ) -> None:
     """A FAIL is a measured result like a PASS, so neither fails the run."""
-    _fake_session(monkeypatch, {"wide": dict.fromkeys(ab.PRESET_SHAPES["wide"], ratio)})
-    assert _main(tmp_path, "wide") == 0
-    assert f"{verdict}: wide" in (tmp_path / "benchmark-ab.txt").read_text()
+    _fake_session(
+        monkeypatch,
+        {
+            "rfdetr": dict.fromkeys(ab.PRESET_SHAPES["rfdetr"], 0.88),
+            "wide": dict.fromkeys(ab.PRESET_SHAPES["wide"], ratio),
+        },
+    )
+    assert _main(tmp_path, "rfdetr,wide") == 0
+    assert f"{verdict}: wide worst ratio {ratio:.3f}" in (tmp_path / "benchmark-ab.txt").read_text()
 
 
+@pytest.mark.parametrize(
+    ("gain_presets", "wide_median", "rfdetr_worst", "wide_verdict", "rfdetr_verdict"),
+    [
+        pytest.param("wide", 0.90, 1.03, "PASS", "PASS: rfdetr worst ratio 1.030", id="wide-at-threshold"),
+        pytest.param("wide", 0.91, 1.03, "FAIL", "PASS: rfdetr worst ratio 1.030", id="wide-misses-threshold"),
+        pytest.param("wide", 0.90, 1.04, "PASS", "FAIL: rfdetr worst ratio 1.040", id="one-slow-rfdetr-shape"),
+        pytest.param("rfdetr,wide", 0.90, 1.04, "PASS", "PASS: rfdetr median ratio 0.890", id="both-gain"),
+    ],
+)
+def test_main_applies_the_selected_gate_to_each_preset(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    gain_presets: str,
+    wide_median: float,
+    rfdetr_worst: float,
+    wide_verdict: str,
+    rfdetr_verdict: str,
+) -> None:
+    """A slow shape fails the guard while a gain verdict depends on the median."""
+    rfdetr = dict.fromkeys(ab.PRESET_SHAPES["rfdetr"], 0.89)
+    rfdetr[max(rfdetr)] = rfdetr_worst
+    wide = dict(zip(sorted(ab.PRESET_SHAPES["wide"]), (0.85, wide_median, wide_median, 1.05), strict=True))
+    _fake_session(monkeypatch, {"rfdetr": rfdetr, "wide": wide})
+    assert _main(tmp_path, "rfdetr,wide", f"--gain-presets={gain_presets}") == 0
+    summary = (tmp_path / "benchmark-ab.txt").read_text()
+    assert rfdetr_verdict in summary
+    assert f"{wide_verdict}: wide median ratio {wide_median:.3f}" in summary
+
+
+def test_wide_gain_must_exceed_the_median_absolute_reference_drift() -> None:
+    """Equal drift fails even when the candidate meets the ratio threshold."""
+    shapes = sorted(ab.PRESET_SHAPES["wide"])
+    repeat = dict(zip(shapes, (0.75, 0.875, 1.125, 1.125), strict=True))
+    comparison = ab.Comparison("wide", dict.fromkeys(shapes, 0.875), repeat, [])
+    assert ab.verdict(comparison, 0.90, 1.03, gain_presets=("wide",)) == (
+        "FAIL: wide median ratio 0.875 (gain 12.5%, needs at most 0.90 and more than the drift 12.5%)"
+    )
+
+
+@pytest.mark.parametrize(
+    "extra_args", [pytest.param((), id="wide-guard"), pytest.param(("--gain-presets=wide",), id="wide-gain")]
+)
 def test_main_fails_an_incomplete_comparison_after_writing_every_table(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], extra_args: tuple[str, ...]
 ) -> None:
     """Missing coverage on one preset fails the run, and the other preset's verdict is still written."""
     partial_wide = dict.fromkeys(sorted(ab.PRESET_SHAPES["wide"])[:-1], 0.5)
     _fake_session(monkeypatch, {"rfdetr": dict.fromkeys(ab.PRESET_SHAPES["rfdetr"], 0.5), "wide": partial_wide})
-    code = _main(tmp_path, "rfdetr,wide")
+    code = _main(tmp_path, "rfdetr,wide", *extra_args)
     assert code != 0
     assert code == ab.INCOMPLETE_EXIT_CODE
     summary = (tmp_path / "benchmark-ab.txt").read_text()
