@@ -189,6 +189,7 @@ def _arguments() -> argparse.Namespace:
         f" {_HOST_ROUTED_IMPLEMENTATION} rows, which the public call deliberately solves with SciPy",
     )
     parser.add_argument("--worker-case", help=argparse.SUPPRESS)
+    parser.add_argument("--count-cases", action="store_true", help="print the number of cases without measuring them")
     parser.add_argument(
         "--output",
         type=Path,
@@ -1706,8 +1707,17 @@ def _benchmark_progress(
 
 
 def main() -> None:
-    """Run the configured matrix and emit structured evidence or skip rows."""
+    """Count or run the configured matrix and emit the requested output.
+
+    Examples:
+        Count the wide workload without running any cases::
+
+            python benchmarks/benchmark.py --preset wide --count-cases
+    """
     arguments = _arguments()
+    if getattr(arguments, "count_cases", False):
+        print(len(_case_matrix(arguments)))
+        return
     worker_case = getattr(arguments, "worker_case", None)
     if worker_case:
         record = _worker_case_record(json.loads(worker_case))

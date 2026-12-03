@@ -4,6 +4,7 @@
 
 ### Changed
 
+- Show one running case count across the same-session A/B benchmark; the candidate's benchmark must report its workload size with `--count-cases`.
 - Let the same-session A/B benchmark require a gain on either or both workloads with `--gain-presets`, defaulting to `rfdetr`.
 - Rework how the hosted GPU lanes check and report their runs:
   - Accept only a bare GPU type in the `gpu` input, so `L4:2` is rejected and the device count comes from `nb_devices`. Manual benchmark dispatch checks that the selected revision defines the chosen preset before starting Modal.
