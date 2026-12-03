@@ -162,7 +162,7 @@ jobs:
         # base no longer serves its security packages, so `apt-get install git`
         # fails with 404. Pinning the builder here keeps the image on Debian 12.
         MODAL_IMAGE_BUILDER_VERSION: "2025.06"
-        MODAL_ENVIRONMENT: torch-hungarian
+        MODAL_ENVIRONMENT: develop
         MODAL_GPU: ${{ matrix.nb_devices > 1 && format('{0}:{1}', inputs.gpu, matrix.nb_devices) || inputs.gpu }}
         MODAL_PYTHON_VERSION: ${{ inputs.python_version }}
         # Passed through the environment rather than interpolated into the

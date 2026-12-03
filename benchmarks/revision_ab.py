@@ -40,8 +40,9 @@ REPO_URL = "https://github.com/Borda/torch-hungarian.git"
 #: Label every benchmark record of this script carries, so a record cannot pass for another run's.
 RUN_LABEL = "revision-ab"
 
-#: Presets the comparison runs; the first is where the gain is gated, the second where nothing may slow down.
+#: Presets the comparison runs by default.
 PRESETS = ("rfdetr", "wide")
+DEFAULT_GAIN_PRESETS = ("rfdetr",)
 
 #: The workload each gated preset must cover before a verdict can pass. It is defined here, not read
 #: from the measured revision's script, because an old or altered revision could silently shrink its own
@@ -337,18 +338,20 @@ def is_complete(comparison: Comparison) -> bool:
     return not comparison.skipped and not missing_shapes(comparison)
 
 
-def verdict(comparison: Comparison, gain_threshold: float, guard: float) -> str:
-    """State whether a comparison passes: a gain on the gated preset, no slowdown on the guard preset.
+def verdict(
+    comparison: Comparison, gain_threshold: float, guard: float, gain_presets: tuple[str, ...] = DEFAULT_GAIN_PRESETS
+) -> str:
+    """State whether a comparison meets its preset's gain or guard requirement.
 
-    The RF-DETR gain must exceed the median absolute per-shape reference drift. Other presets
-    use the worst candidate ratio. A subset of the preset's workload, whether the passes disagree or
+    Each selected preset's gain must exceed the median absolute per-shape reference drift. Other presets
+    use the worst candidate ratio. A subset of any preset's workload, whether the passes disagree or
     all omit the same shapes, only supports a diagnostic table.
     """
     if not is_complete(comparison):
         return f"INCOMPLETE: {comparison.preset} lacks full matched shape coverage"
-    median = statistics.median(comparison.candidate.values())
-    drift = statistics.median(abs(ratio - 1.0) for ratio in comparison.repeat.values())
-    if comparison.preset == PRESETS[0]:
+    if comparison.preset in gain_presets:
+        median = statistics.median(comparison.candidate.values())
+        drift = statistics.median(abs(ratio - 1.0) for ratio in comparison.repeat.values())
         gain = 1.0 - median
         passed = median <= gain_threshold and gain > drift
         return (
@@ -359,7 +362,9 @@ def verdict(comparison: Comparison, gain_threshold: float, guard: float) -> str:
     return f"{'PASS' if worst <= guard else 'FAIL'}: {comparison.preset} worst ratio {worst:.3f} (needs at most {guard:.2f})"
 
 
-def format_comparison(comparison: Comparison, gain_threshold: float, guard: float) -> str:
+def format_comparison(
+    comparison: Comparison, gain_threshold: float, guard: float, gain_presets: tuple[str, ...] = DEFAULT_GAIN_PRESETS
+) -> str:
     """Render one preset's per-shape ratios, the summary line and the verdict as plain text."""
     which = "" if comparison.label == "candidate" else f" ({comparison.label})"
     lines = [f"Preset {comparison.preset}{which}, {BACKEND}/{VALIDATION}: median warm time, ratio to the reference", ""]
@@ -376,7 +381,7 @@ def format_comparison(comparison: Comparison, gain_threshold: float, guard: floa
     if missing := missing_shapes(comparison):
         shapes = ", ".join(" x ".join(map(str, shape)) for shape in missing)
         lines.append(f"Shapes outside the {comparison.preset} workload or missing from it: {shapes}")
-    lines.append(verdict(comparison, gain_threshold, guard))
+    lines.append(verdict(comparison, gain_threshold, guard, gain_presets))
     return "\n".join(lines)
 
 
@@ -486,9 +491,14 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--presets",
         default=",".join(PRESETS),
-        help=f"comma-separated subset of {','.join(PRESETS)}; rfdetr is gated on the gain, wide on the guard",
+        help=f"comma-separated subset of {','.join(PRESETS)} to compare",
     )
     parser.add_argument("--process-rounds", type=int, default=3)
+    parser.add_argument(
+        "--gain-presets",
+        default=",".join(DEFAULT_GAIN_PRESETS),
+        help="comma-separated subset of --presets that must show a gain (default: %(default)s)",
+    )
     parser.add_argument("--gain-threshold", type=float, default=0.90, help="largest median ratio that counts as a gain")
     parser.add_argument("--guard", type=float, default=1.03, help="largest ratio any other preset may show")
     parser.add_argument("--repo-url", default=REPO_URL)
@@ -507,6 +517,15 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error(f"--presets accepts only {', '.join(PRESET_SHAPES)}; unsupported: {', '.join(unsupported)}")
     if len(set(arguments.presets)) != len(arguments.presets):
         parser.error("--presets names a preset more than once")
+    arguments.gain_presets = tuple(filter(None, arguments.gain_presets.split(",")))
+    if not arguments.gain_presets:
+        parser.error("--gain-presets must name at least one preset")
+    if unsupported := sorted(set(arguments.gain_presets) - set(PRESET_SHAPES)):
+        parser.error(f"--gain-presets accepts only {', '.join(PRESET_SHAPES)}; unsupported: {', '.join(unsupported)}")
+    if len(set(arguments.gain_presets)) != len(arguments.gain_presets):
+        parser.error("--gain-presets names a preset more than once")
+    if excluded := sorted(set(arguments.gain_presets) - set(arguments.presets)):
+        parser.error(f"--gain-presets must be a subset of --presets; not in --presets: {', '.join(excluded)}")
     return arguments
 
 
@@ -540,7 +559,9 @@ def main(argv: list[str] | None = None) -> int:
             medians = [warm_medians(records) for _, records in passes]
             for index in range(1, len(runs) - 1):
                 comparison = compare(preset, medians[0], medians[index], medians[-1], runs[index].label)
-                sections.append(format_comparison(comparison, arguments.gain_threshold, arguments.guard))
+                sections.append(
+                    format_comparison(comparison, arguments.gain_threshold, arguments.guard, arguments.gain_presets)
+                )
                 if not is_complete(comparison):
                     incomplete.append(f"{preset} ({runs[index].label})")
             summary_path.write_text("\n\n".join(sections) + "\n", encoding="utf-8")

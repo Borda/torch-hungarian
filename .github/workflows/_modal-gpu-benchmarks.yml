@@ -122,7 +122,7 @@ jobs:
         MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
         # See _modal-gpu-tests.yml: the default builder's Debian 11 base fails apt.
         MODAL_IMAGE_BUILDER_VERSION: "2025.06"
-        MODAL_ENVIRONMENT: torch-hungarian
+        MODAL_ENVIRONMENT: develop
         MODAL_GPU: ${{ inputs.gpu }}
         # Passed through the environment rather than interpolated into the
         # command line, so workflow inputs cannot inject shell syntax.
