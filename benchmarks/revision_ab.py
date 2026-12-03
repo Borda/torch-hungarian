@@ -31,6 +31,8 @@ import statistics
 import subprocess
 import sys
 import tempfile
+from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 from typing import NamedTuple
 
@@ -109,6 +111,11 @@ def build_runs(reference: str, candidate: str, extra_candidates: tuple[str, ...]
     """
     extras = [Run(f"candidate {revision[:7]}", revision) for revision in extra_candidates]
     return [Run("reference", reference), Run("candidate", candidate), *extras, Run("reference repeat", reference)]
+
+
+def _build_passes(presets: list[str], runs: list[Run]) -> list[tuple[str, int, Run]]:
+    """Plan the flat session with a stable pass index within each preset's artifacts."""
+    return [(preset, index, run) for preset in presets for index, run in enumerate(runs)]
 
 
 def _is_positive_time(value: object) -> bool:
@@ -423,22 +430,104 @@ def check_benchmark_compatibility(repo: Path, run: Run, presets: list[str]) -> N
         raise ValueError(f"{prefix}: unsupported presets {', '.join(sorted(unsupported))}")
 
 
-def run_preset(repo: Path, run: Run, preset: str, rounds: int, output: Path) -> None:
-    """Check out ``run.revision`` and run one preset from that checkout, with its own source on the path."""
-    environment = _checkout_benchmark(repo, run)
-    command = [
-        sys.executable,
-        benchmark_script(repo),
+def _preset_options(preset: str, rounds: int) -> list[str]:
+    """Use the same case selectors for the count probe and the measured pass."""
+    return [
         f"--preset={preset}",
         f"--backends={BACKEND}",
         f"--validation-modes={VALIDATION}",
         "--dtypes=float32",
         f"--process-rounds={rounds}",
+    ]
+
+
+def _count_cases(repo: Path, candidate: Run, preset: str, rounds: int) -> int | None:
+    """Read the candidate's workload size if its benchmark supports the count-only CLI."""
+    try:
+        environment = _checkout_benchmark(repo, candidate)
+        result = subprocess.run(
+            [sys.executable, benchmark_script(repo), "--count-cases", *_preset_options(preset, rounds)],
+            cwd=repo,
+            env=environment,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            check=False,
+        )
+        stdout = result.stdout.strip()
+        if result.returncode or not re.fullmatch(r"[0-9]+", stdout):
+            return None
+        return int(stdout) or None
+    except (OSError, ValueError, subprocess.CalledProcessError):
+        return None
+
+
+def _rewrite_progress(
+    line: str,
+    pass_number: int,
+    pass_total: int,
+    preset: str,
+    label: str,
+    completed_before: int,
+    total_cases: int | None,
+) -> tuple[str, int | None]:
+    """Format exact case progress lines and return their child-local completion count."""
+    match = re.fullmatch(r"Benchmark cases: ([0-9]+)/([0-9]+)(\r?\n)?", line)
+    if match is None:
+        return line, None
+    child_done, child_total, ending = match.groups()
+    completed = int(child_done)
+    counts = f"{child_done}/{child_total}" if total_cases is None else f"{completed_before + completed}/{total_cases}"
+    return (
+        f"A/B pass {pass_number}/{pass_total} ({preset}, {label}) · Benchmark cases: {counts}{ending or ''}",
+        completed,
+    )
+
+
+def run_preset(
+    repo: Path,
+    run: Run,
+    preset: str,
+    rounds: int,
+    output: Path,
+    rewrite_stderr: Callable[[str], tuple[str, int | None]],
+) -> int | None:
+    """Measure one preset from its own checkout and stream the child's diagnostics.
+
+    Returns:
+        The last completion count reported by the child, if present.
+
+    Raises:
+        subprocess.CalledProcessError: The child failed after its diagnostics were forwarded.
+
+    Examples:
+        Pass a callback that leaves each diagnostic line intact and provides no completion count::
+
+            run_preset(repo, run, "rfdetr", 3, output, lambda line: (line, None))
+    """
+    environment = _checkout_benchmark(repo, run)
+    command = [
+        sys.executable,
+        benchmark_script(repo),
+        *_preset_options(preset, rounds),
         "--expect-implementation=triton",
         f"--label={RUN_LABEL}",
         f"--output={output}",
     ]
-    subprocess.run(command, cwd=repo, env=environment, check=True)
+    completed = None
+    with subprocess.Popen(
+        command, cwd=repo, env=environment, stderr=subprocess.PIPE, text=True, errors="replace"
+    ) as child:
+        assert child.stderr is not None
+        child.stderr.reconfigure(newline="")
+        for line in child.stderr:
+            rewritten, count = rewrite_stderr(line)
+            if count is not None:
+                completed = count
+            print(rewritten, end="", file=sys.stderr, flush=True)
+        if returncode := child.wait():
+            raise subprocess.CalledProcessError(returncode, command)
+    return completed
 
 
 def _archive_pass(combined: Path, output: Path, run: Run, preset: str, error: Exception | None) -> None:
@@ -458,24 +547,6 @@ def _archive_pass(combined: Path, output: Path, run: Run, preset: str, error: Ex
                 destination.write(json.dumps({**record, **identity}) + "\n")
         if error is not None:
             destination.write(json.dumps({"status": "ab_pass_failed", "details": [str(error)], **identity}) + "\n")
-
-
-def measure(
-    repo: Path, runs: list[Run], preset: str, rounds: int, directory: Path, combined: Path
-) -> list[tuple[Run, list[dict]]]:
-    """Measure each pass, preserving available evidence even when a pass raises."""
-    passes = []
-    for index, run in enumerate(runs):
-        output = directory / f"ab-{preset}-{index}-{run.revision[:12]}.jsonl"
-        try:
-            run_preset(repo, run, preset, rounds, output)
-            records = validated_records(output, run.revision, repo, rounds)
-        except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
-            _archive_pass(combined, output, run, preset, error)
-            raise
-        _archive_pass(combined, output, run, preset, None)
-        passes.append((run, records))
-    return passes
 
 
 def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
@@ -535,6 +606,11 @@ def main(argv: list[str] | None = None) -> int:
     Returns:
         0 when every comparison reached a PASS or FAIL verdict, or :data:`INCOMPLETE_EXIT_CODE` when any
         comparison lacks full matched shape coverage. Invalid evidence raises instead.
+
+    Examples:
+        Run both default workloads and save their summary and JSONL::
+
+            python benchmarks/revision_ab.py --reference <sha> --candidate <sha>
     """
     arguments = parse_arguments(argv)
     runs = build_runs(arguments.reference, arguments.candidate, arguments.extra_candidates)
@@ -547,24 +623,55 @@ def main(argv: list[str] | None = None) -> int:
     sections = []
     incomplete = []
     with tempfile.TemporaryDirectory(prefix="torch-hungarian-ab-") as scratch:
-        repo = Path(scratch) / "repo"
+        directory = Path(scratch)
+        repo = directory / "repo"
         subprocess.run(["git", "clone", "-q", arguments.repo_url, str(repo)], check=True)
         for run in runs[:-1]:
             check_benchmark_compatibility(repo, run, presets)
-        for preset in presets:
-            passes = measure(repo, runs, preset, arguments.process_rounds, Path(scratch), combined)
-            protocols = [measurement_protocols(records) for _, records in passes]
-            for (run, _), protocol in zip(passes[1:], protocols[1:], strict=True):
-                check_matching_protocols(protocols[0], protocol, preset, run.label)
-            medians = [warm_medians(records) for _, records in passes]
-            for index in range(1, len(runs) - 1):
-                comparison = compare(preset, medians[0], medians[index], medians[-1], runs[index].label)
+
+        passes = _build_passes(presets, runs)
+        case_counts = {preset: _count_cases(repo, runs[1], preset, arguments.process_rounds) for preset in presets}
+        known_counts = [count for count in case_counts.values() if count is not None]
+        total_cases = len(runs) * sum(known_counts) if len(known_counts) == len(presets) else None
+        completed_before = 0
+        preset_records = []
+        for pass_number, (preset, index, run) in enumerate(passes, start=1):
+            output = directory / f"ab-{preset}-{index}-{run.revision[:12]}.jsonl"
+            rewrite_stderr = partial(
+                _rewrite_progress,
+                pass_number=pass_number,
+                pass_total=len(passes),
+                preset=preset,
+                label=run.label,
+                completed_before=completed_before,
+                total_cases=total_cases,
+            )
+            try:
+                completed = run_preset(repo, run, preset, arguments.process_rounds, output, rewrite_stderr)
+                records = validated_records(output, run.revision, repo, arguments.process_rounds)
+            except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
+                _archive_pass(combined, output, run, preset, error)
+                raise
+            _archive_pass(combined, output, run, preset, None)
+            completed_before += completed if completed is not None else (case_counts[preset] or 0)
+            preset_records.append(records)
+
+            # Finish each preset's comparisons before the next preset can fail or start measuring.
+            if index != len(runs) - 1:
+                continue
+            protocols = [measurement_protocols(records) for records in preset_records]
+            for other, protocol in zip(runs[1:], protocols[1:], strict=True):
+                check_matching_protocols(protocols[0], protocol, preset, other.label)
+            medians = [warm_medians(records) for records in preset_records]
+            for position in range(1, len(runs) - 1):
+                comparison = compare(preset, medians[0], medians[position], medians[-1], runs[position].label)
                 sections.append(
                     format_comparison(comparison, arguments.gain_threshold, arguments.guard, arguments.gain_presets)
                 )
                 if not is_complete(comparison):
-                    incomplete.append(f"{preset} ({runs[index].label})")
+                    incomplete.append(f"{preset} ({runs[position].label})")
             summary_path.write_text("\n\n".join(sections) + "\n", encoding="utf-8")
+            preset_records.clear()
     print("\n\n".join(sections))
     if incomplete:
         print(f"INCOMPLETE: no verdict for {', '.join(incomplete)}; see {summary_path}", file=sys.stderr)

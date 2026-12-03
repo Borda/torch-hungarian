@@ -2199,6 +2199,39 @@ def test_nonterminal_progress_writes_bounded_completion_lines(
     assert output.splitlines() == [f"Benchmark cases: {completed}/{total}" for completed in expected_counts]
 
 
+def test_count_cases_prints_matrix_length_without_cuda_or_output_work(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """The count-only CLI can inspect a CUDA workload without touching the GPU or creating files."""
+    output = tmp_path / "results" / "count.jsonl"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "benchmark.py",
+            "--count-cases",
+            "--preset=wide",
+            "--backends=public_cuda,triton",
+            "--validation-modes=full,off",
+            "--dtypes=float32",
+            "--process-rounds=2",
+            f"--output={output}",
+        ],
+    )
+
+    def unexpected_work() -> None:
+        pytest.fail("count mode touched CUDA or collected machine metadata")
+
+    monkeypatch.setattr(benchmark.torch.cuda, "is_available", unexpected_work)
+    monkeypatch.setattr(benchmark, "_run_metadata", unexpected_work)
+    expected = len(benchmark._case_matrix(benchmark._arguments()))
+
+    benchmark.main()
+
+    assert capsys.readouterr() == (f"{expected}\n", "")
+    assert not output.parent.exists()
+
+
 def test_main_tracks_the_complete_case_matrix_with_one_progress_bar(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,

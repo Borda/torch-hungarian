@@ -112,6 +112,39 @@ def test_build_runs_places_extra_candidates_between_the_candidate_and_the_repeat
     assert [run.revision for run in runs] == [REFERENCE, CANDIDATE, *extras, REFERENCE]
 
 
+def test_build_passes_keeps_each_preset_and_its_runs_in_order() -> None:
+    """Keep the reference, candidate, and repeat adjacent for each preset."""
+    reference, candidate, repeat = runs = ab.build_runs(REFERENCE, CANDIDATE)
+    assert ab._build_passes(["wide", "rfdetr"], runs) == [
+        ("wide", 0, reference),
+        ("wide", 1, candidate),
+        ("wide", 2, repeat),
+        ("rfdetr", 0, reference),
+        ("rfdetr", 1, candidate),
+        ("rfdetr", 2, repeat),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("line", "total_cases", "expected", "completed"),
+    [
+        pytest.param(
+            "Benchmark cases: 2/12\n", 66, "A/B pass 4/6 (wide, reference) · Benchmark cases: 56/66\n", 2, id="known"
+        ),
+        pytest.param(
+            "Benchmark cases: 2/12\n", None, "A/B pass 4/6 (wide, reference) · Benchmark cases: 2/12\n", 2, id="unknown"
+        ),
+        pytest.param(" warning with spaces \r\n", 66, " warning with spaces \r\n", None, id="diagnostic"),
+        pytest.param("Benchmark cases: 2/12 retrying\n", 66, "Benchmark cases: 2/12 retrying\n", None, id="extra-text"),
+    ],
+)
+def test_rewrite_progress_only_changes_exact_case_lines(
+    line: str, total_cases: int | None, expected: str, completed: int | None
+) -> None:
+    """Use global counts when known and keep other child messages intact."""
+    assert ab._rewrite_progress(line, 4, 6, "wide", "reference", 54, total_cases) == (expected, completed)
+
+
 def test_parse_arguments_splits_and_checks_extra_candidates() -> None:
     """Extra candidates must be full commits, like the main two."""
     arguments = ab.parse_arguments(
@@ -361,10 +394,13 @@ def test_run_preset_runs_a_revision_that_keeps_its_script_under_tests(
     """A reference from before the move to the benchmarks directory is run from its own location."""
     (tmp_path / "tests").mkdir()
     (tmp_path / "tests/benchmark.py").write_text("")
-    calls = []
-    monkeypatch.setattr(ab.subprocess, "run", lambda command, **kwargs: calls.append((command, kwargs)))
-    ab.run_preset(tmp_path, ab.Run("reference", REFERENCE), "rfdetr", 3, tmp_path / "out.jsonl")
-    assert calls[1][0][1] == "tests/benchmark.py"
+    monkeypatch.setattr(ab, "_checkout_benchmark", lambda repo, run: {})
+    with patch.object(ab.subprocess, "Popen", autospec=True) as popen:
+        popen.return_value.__enter__.return_value.wait.return_value = 0
+        ab.run_preset(
+            tmp_path, ab.Run("reference", REFERENCE), "rfdetr", 3, tmp_path / "out.jsonl", lambda line: (line, None)
+        )
+    assert popen.call_args.args[0][1] == "tests/benchmark.py"
 
 
 def test_run_preset_checks_out_the_revision_and_runs_from_its_own_source(
@@ -375,10 +411,14 @@ def test_run_preset_checks_out_the_revision_and_runs_from_its_own_source(
     monkeypatch.setenv("TLA_BENCHMARK_SOURCE_PATH", "/elsewhere")
     monkeypatch.setenv("TLA_BENCHMARK_GIT_REVISION", "stale")
     monkeypatch.setattr(ab.subprocess, "run", lambda command, **kwargs: calls.append((command, kwargs)))
-    ab.run_preset(tmp_path, ab.Run("candidate", CANDIDATE), "rfdetr", 3, tmp_path / "out.jsonl")
-    checkout, benchmark = calls
+    with patch.object(ab.subprocess, "Popen", autospec=True) as popen:
+        popen.return_value.__enter__.return_value.wait.return_value = 0
+        ab.run_preset(
+            tmp_path, ab.Run("candidate", CANDIDATE), "rfdetr", 3, tmp_path / "out.jsonl", lambda line: (line, None)
+        )
+    (checkout,) = calls
     assert checkout[0][-3:] == ["-q", "--detach", CANDIDATE]
-    command, kwargs = benchmark
+    (command,), kwargs = popen.call_args
     assert command[1:3] == ["benchmarks/benchmark.py", "--preset=rfdetr"]
     assert f"--backends={ab.BACKEND}" in command
     assert f"--validation-modes={ab.VALIDATION}" in command
@@ -386,6 +426,73 @@ def test_run_preset_checks_out_the_revision_and_runs_from_its_own_source(
     assert kwargs["cwd"] == tmp_path
     assert kwargs["env"]["PYTHONPATH"].split(os.pathsep)[0] == str(tmp_path / "src")
     assert "TLA_BENCHMARK_SOURCE_PATH" not in kwargs["env"] and "TLA_BENCHMARK_GIT_REVISION" not in kwargs["env"]
+
+
+@pytest.mark.parametrize(
+    ("returncode", "stdout", "expected"),
+    [
+        pytest.param(0, "54\n", 54, id="count"),
+        pytest.param(2, "54\n", None, id="old-cli"),
+        pytest.param(0, "54\n12\n", None, id="multiple-integers"),
+        pytest.param(0, "count: 54\n", None, id="diagnostics"),
+        pytest.param(0, "0\n", None, id="zero"),
+    ],
+)
+def test_case_count_uses_candidate_cli_and_accepts_only_positive_integer(
+    tmp_path: Path, returncode: int, stdout: str, expected: int | None
+) -> None:
+    """Probe with the same workload selectors and import environment as a measured pass."""
+    candidate = ab.Run("candidate", CANDIDATE)
+    environment = {"PYTHONPATH": str(tmp_path / "src")}
+    with (
+        patch.object(ab, "_checkout_benchmark", autospec=True, return_value=environment) as checkout,
+        patch.object(ab.subprocess, "run", autospec=True) as runner,
+    ):
+        runner.return_value = subprocess.CompletedProcess([], returncode, stdout=stdout)
+        assert ab._count_cases(tmp_path, candidate, "rfdetr", 3) == expected
+    checkout.assert_called_once_with(tmp_path, candidate)
+    assert runner.call_args.args[0] == [
+        sys.executable,
+        "benchmarks/benchmark.py",
+        "--count-cases",
+        "--preset=rfdetr",
+        "--backends=public_cuda",
+        "--validation-modes=full",
+        "--dtypes=float32",
+        "--process-rounds=3",
+    ]
+    assert runner.call_args.kwargs["cwd"] == tmp_path
+    assert runner.call_args.kwargs["env"] is environment
+
+
+def test_run_preset_forwards_both_streams_and_drains_stderr_on_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """A historical child needs only its existing flags and its final diagnostics survive a failure."""
+    script = tmp_path / "tests" / "benchmark.py"
+    script.parent.mkdir()
+    script.write_text(
+        "import sys\n"
+        "assert '--count-cases' not in sys.argv\n"
+        "print('child stdout')\n"
+        "sys.stderr.buffer.write(b' warning \\r\\nBenchmark cases: 1/3\\nlast diagnostic')\n"
+        "raise SystemExit(7)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ab, "_checkout_benchmark", lambda repo, run: os.environ.copy())
+    run = ab.Run("reference", REFERENCE)
+
+    def rewrite_stderr(line: str) -> tuple[str, int | None]:
+        return ab._rewrite_progress(line, 4, 6, "wide", run.label, 9, 18)
+
+    with pytest.raises(subprocess.CalledProcessError) as raised:
+        ab.run_preset(tmp_path, run, "wide", 3, tmp_path / "out.jsonl", rewrite_stderr)
+
+    assert raised.value.returncode == 7
+    assert capfd.readouterr() == (
+        "child stdout\n",
+        " warning \r\nA/B pass 4/6 (wide, reference) · Benchmark cases: 10/18\nlast diagnostic",
+    )
 
 
 @pytest.mark.parametrize(
@@ -419,35 +526,35 @@ def test_opposing_shape_drift_cannot_cancel() -> None:
     assert ab.verdict(ab.compare("rfdetr", reference, candidate, repeat), 0.90, 1.03).startswith("FAIL")
 
 
-@patch.object(ab.subprocess, "run", autospec=True)
-def test_failed_pass_archives_child_records_and_previous_pass(tmp_run, tmp_path: Path) -> None:
+def test_failed_pass_archives_child_records_and_previous_pass(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Diagnostic records are available when the candidate subprocess exits nonzero."""
-    repo = tmp_path.resolve()
-    output_dir = repo / "passes"
-    output_dir.mkdir()
-    combined = repo / "combined.jsonl"
-    runs = ab.build_runs(REFERENCE, CANDIDATE)
+    _fake_session(monkeypatch, {preset: dict.fromkeys(ab.PRESET_SHAPES[preset], 0.88) for preset in ab.PRESETS})
+    write_records = ab.run_preset
 
-    def simulate_child(command, **kwargs):
-        """Return checkout success, then emit the child process's diagnostic or measured records."""
-        if command[0] == "git":
-            return subprocess.CompletedProcess(command, 0)
-        output = Path(next(arg.split("=", 1)[1] for arg in command if arg.startswith("--output=")))
-        if f"-0-{REFERENCE[:12]}" in output.name:
-            _write(output, _good_records(repo))
-            return subprocess.CompletedProcess(command, 0)
-        _write(output, [{"status": "identity_failed", "details": ["parity check failed"]}])
-        raise subprocess.CalledProcessError(1, command)
+    def run_preset(repo, run, preset, rounds, output, rewrite_stderr):
+        if preset == "wide" and run.label == "candidate":
+            _write(output, [{"status": "identity_failed", "details": ["parity check failed"]}])
+            raise subprocess.CalledProcessError(1, ["benchmark.py"])
+        write_records(repo, run, preset, rounds, output, rewrite_stderr)
 
-    tmp_run.side_effect = simulate_child
+    monkeypatch.setattr(ab, "run_preset", run_preset)
     with pytest.raises(subprocess.CalledProcessError) as raised:
-        ab.measure(repo, runs, "rfdetr", ROUNDS, output_dir, combined)
-    records = [json.loads(line) for line in combined.read_text().splitlines()]
+        _main(tmp_path, "rfdetr,wide")
+    records = [json.loads(line) for line in (tmp_path / "benchmark-ab.jsonl").read_text().splitlines()]
     assert raised.value.returncode == 1
-    assert len(records) == 8
-    assert records[0]["ab_revision"] == REFERENCE and records[0]["status"] == "measured"
+    previous_passes = list(dict.fromkeys((record["ab_preset"], record["ab_run"]) for record in records[:-2]))
+    assert previous_passes == [
+        ("rfdetr", "reference"),
+        ("rfdetr", "candidate"),
+        ("rfdetr", "reference repeat"),
+        ("wide", "reference"),
+    ]
+    assert all(record["status"] == "measured" for record in records[:-2])
     assert records[-2]["ab_revision"] == CANDIDATE and records[-2]["status"] == "identity_failed"
     assert records[-1]["status"] == "ab_pass_failed"
+    summary = (tmp_path / "benchmark-ab.txt").read_text()
+    assert "PASS: rfdetr median ratio 0.880" in summary
+    assert "wide" not in summary
 
 
 @patch.object(ab.subprocess, "run", autospec=True)
@@ -578,10 +685,10 @@ def _fake_session(monkeypatch: pytest.MonkeyPatch, candidate: dict[str, dict[tup
     The reference and its repeat measure each preset's whole workload at 1 ms; the candidate measures the
     shapes and medians in ``candidate`` for each preset.
     """
-    monkeypatch.setattr(ab.subprocess, "run", lambda command, **kwargs: subprocess.CompletedProcess(command, 0))
+    monkeypatch.setattr(ab.subprocess, "run", lambda command, **kwargs: subprocess.CompletedProcess(command, 0, ""))
     monkeypatch.setattr(ab, "check_benchmark_compatibility", lambda repo, run, presets: None)
 
-    def run_preset(repo: Path, run: object, preset: str, rounds: int, output: Path) -> None:
+    def run_preset(repo: Path, run: object, preset: str, rounds: int, output: Path, rewrite_stderr=None) -> None:
         shapes = candidate[preset] if run.revision == CANDIDATE else dict.fromkeys(ab.PRESET_SHAPES[preset], 1.0)
         rows = [
             row
@@ -604,6 +711,56 @@ def _main(tmp_path: Path, presets: str, *extra_args: str) -> int:
             *extra_args,
         ]
     )
+
+
+@pytest.mark.parametrize(
+    ("wide_count", "reference_count", "expected_counts"),
+    [
+        pytest.param(12, 54, ["54/198", "108/198", "162/198", "174/198", "186/198", "198/198"], id="known"),
+        pytest.param(None, 54, ["54/54"] * 3 + ["12/12"] * 3, id="unknown"),
+        pytest.param(12, 53, ["53/198", "107/198", "161/198", "173/198", "185/198", "197/198"], id="older-workload"),
+    ],
+)
+def test_main_numbers_the_flat_session_and_keeps_verdict_output(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    wide_count: int | None,
+    reference_count: int,
+    expected_counts: list[str],
+) -> None:
+    """The second preset continues the global count, or all passes use local counts if a probe fails."""
+    _fake_session(monkeypatch, {preset: dict.fromkeys(ab.PRESET_SHAPES[preset], 0.88) for preset in ab.PRESETS})
+    write_records = ab.run_preset
+    probes = []
+    totals = {"rfdetr": 54, "wide": 12}
+
+    def count_cases(repo, run, preset, rounds):
+        probes.append((run, preset, rounds))
+        return totals[preset] if preset == "rfdetr" else wide_count
+
+    def run_preset(repo, run, preset, rounds, output, rewrite_stderr):
+        assert probes == [(ab.Run("candidate", CANDIDATE), name, ROUNDS) for name in ab.PRESETS]
+        count = reference_count if (preset, run.label) == ("rfdetr", "reference") else totals[preset]
+        line, completed = rewrite_stderr(f"Benchmark cases: {count}/{count}\n")
+        sys.stderr.write(line)
+        write_records(repo, run, preset, rounds, output, rewrite_stderr)
+        return completed
+
+    monkeypatch.setattr(ab, "_count_cases", count_cases)
+    monkeypatch.setattr(ab, "run_preset", run_preset)
+    assert _main(tmp_path, "rfdetr,wide") == 0
+
+    stdout, stderr = capsys.readouterr()
+    assert stdout == (tmp_path / "benchmark-ab.txt").read_text()
+    assert "PASS: rfdetr median ratio 0.880" in stdout
+    assert "PASS: wide worst ratio 0.880" in stdout
+    labels = ["reference", "candidate", "reference repeat"]
+    names = [(preset, label) for preset in ab.PRESETS for label in labels]
+    assert stderr.splitlines() == [
+        f"A/B pass {index}/6 ({preset}, {label}) · Benchmark cases: {count}"
+        for index, ((preset, label), count) in enumerate(zip(names, expected_counts, strict=True), start=1)
+    ]
 
 
 @pytest.mark.parametrize(
