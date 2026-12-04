@@ -263,24 +263,24 @@ Both tables time the public `batch_linear_assignment` call with full validation 
 
 #### Wide shapes
 
-| `batch x workers x tasks` | 0.1.0 [ms]            | 0.2.0 [ms]            | develop [ms]          |
+| `batch x workers x tasks` | `0.1.0` [ms]          | `0.2.0` [ms]          | `develop` [ms]        |
 | ------------------------- | --------------------- | --------------------- | --------------------- |
 | `208 x 300 x 300`         | 8.54 / 13.80 / 7.32   | 7.18 / 11.14 / 5.86   | 5.91 / 8.69 / 4.81    |
 | `208 x 300 x 600`         | 4.94 / 6.15 / 3.15    | 2.89 / 3.02 / 1.95    | 2.75 / 2.75 / 1.79    |
 | `208 x 512 x 512`         | 22.03 / 34.59 / 18.52 | 16.48 / 23.93 / 12.62 | 14.03 / 18.17 / 10.38 |
 | `832 x 300 x 60`          | 2.07 / 1.20 / 0.81    | 1.64 / 1.08 / 0.92    | 1.68 / 1.12 / 0.84    |
-| median ratio to 0.1.0     | 1.00 / 1.00 / 1.00    | 0.77 / 0.75 / 0.74    | 0.66 / 0.58 / 0.61    |
+| median ratio to `0.1.0`   | 1.00 / 1.00 / 1.00    | 0.77 / 0.75 / 0.74    | 0.66 / 0.58 / 0.61    |
 
 #### RF-DETR shapes
 
 RF-DETR matches `300` queries against a small number of targets. Each row is the mean time over the six shapes with those target counts, over batches of `52`, `208` and `624`.
 
-| targets per image     | 0.1.0 [ms]         | 0.2.0 [ms]         | develop [ms]       |
-| --------------------- | ------------------ | ------------------ | ------------------ |
-| `1`, `2`              | 0.52 / 0.34 / 0.29 | 0.42 / 0.27 / 0.24 | 0.44 / 0.27 / 0.25 |
-| `5`, `10`             | 0.67 / 0.38 / 0.34 | 0.52 / 0.33 / 0.28 | 0.55 / 0.32 / 0.29 |
-| `20`, `30`            | 0.84 / 0.50 / 0.42 | 0.70 / 0.46 / 0.35 | 0.72 / 0.47 / 0.36 |
-| median ratio to 0.1.0 | 1.00 / 1.00 / 1.00 | 0.80 / 0.85 / 0.84 | 0.85 / 0.85 / 0.87 |
+| targets per image       | `0.1.0` [ms]       | `0.2.0` [ms]       | `develop` [ms]     |
+| ----------------------- | ------------------ | ------------------ | ------------------ |
+| `1`, `2`                | 0.52 / 0.34 / 0.29 | 0.42 / 0.27 / 0.24 | 0.44 / 0.27 / 0.25 |
+| `5`, `10`               | 0.67 / 0.38 / 0.34 | 0.52 / 0.33 / 0.28 | 0.55 / 0.32 / 0.29 |
+| `20`, `30`              | 0.84 / 0.50 / 0.42 | 0.70 / 0.46 / 0.35 | 0.72 / 0.47 / 0.36 |
+| median ratio to `0.1.0` | 1.00 / 1.00 / 1.00 | 0.80 / 0.85 / 0.84 | 0.85 / 0.85 / 0.87 |
 
 Do not read the RF-DETR gap between `0.2.0` and `develop` from this table: each session ran `develop` before `0.2.0` and did not repeat `0.2.0`. Separate runs timed the `develop` solver against `0.2.0` and closed with a `0.2.0` repeat. Their median ratios were `0.997` on the A100 ([run `47196432837`](https://github.com/Borda/torch-hungarian/actions/runs/47196432837)), `1.001` on the H100 ([run `47397531367`](https://github.com/Borda/torch-hungarian/actions/runs/47397531367)) and `1.009` on the L4 over fifteen rounds ([run `47312849960`](https://github.com/Borda/torch-hungarian/actions/runs/47312849960)), with worst shapes of `1.019`, `1.024` and `1.055`. Against the closing `0.2.0` repeat the same medians are `1.007`, `1.000` and `1.015`, so a cost of about `1%` on the A100 and the L4 is not ruled out. A shorter nine-round L4 run read a median of `1.034` and a worst shape of `1.077` ([run `47218754014`](https://github.com/Borda/torch-hungarian/actions/runs/47218754014)). The H100 and fifteen-round L4 runs timed only the RF-DETR shapes, so their logs score those shapes against the speed-gain threshold and report `FAIL`; read their ratios as a check for a slowdown.
 
