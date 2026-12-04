@@ -289,13 +289,33 @@ def test_verdict_requires_a_gain_above_the_threshold_and_the_drift() -> None:
     assert ab.verdict(_comparison("rfdetr", 0.88, repeat=1.15), 0.90, 1.03).startswith("FAIL")
 
 
-def test_verdict_for_the_guard_preset_looks_at_the_worst_shape() -> None:
-    """Nothing outside the gated preset may slow down by more than the guard."""
-    assert ab.verdict(_comparison("wide", 1.02), 0.90, 1.03).startswith("PASS")
-    complete = _comparison("wide", 0.9)
+@pytest.mark.parametrize(
+    ("median", "worst", "expected"),
+    [
+        pytest.param(1.02, 1.02, "PASS", id="median-at-limit"),
+        pytest.param(1.021, 1.021, "FAIL", id="median-above-limit"),
+        pytest.param(0.9, 1.10, "PASS", id="peak-at-limit"),
+        pytest.param(0.9, 1.101, "FAIL", id="peak-above-limit"),
+    ],
+)
+def test_verdict_for_the_guard_preset_is_strict_on_the_median_and_loose_on_the_peak(
+    median: float, worst: float, expected: str
+) -> None:
+    """Outside the gated preset the median and the worst shape each have their own limit."""
+    complete = _comparison("wide", median)
     slowest = max(complete.candidate)
-    slow = ab.Comparison("wide", {**complete.candidate, slowest: 1.05}, complete.repeat, [])
-    assert ab.verdict(slow, 0.90, 1.03).startswith("FAIL")
+    comparison = ab.Comparison("wide", {**complete.candidate, slowest: worst}, complete.repeat, [])
+    assert ab.verdict(comparison, 0.90, 1.10) == (
+        f"{expected}: wide median ratio {median:.3f}, worst ratio {worst:.3f} (needs at most 1.02 and 1.10)"
+    )
+
+
+def test_parse_arguments_default_guard_limits() -> None:
+    """The default limits allow a 2% median slowdown and a 10% peak, and each can be tuned."""
+    commits = [f"--reference={REFERENCE}", f"--candidate={CANDIDATE}"]
+    arguments = ab.parse_arguments(commits)
+    assert (arguments.median_guard, arguments.guard) == (1.02, 1.10)
+    assert ab.parse_arguments([*commits, "--median-guard=1.01"]).median_guard == 1.01
 
 
 def test_format_comparison_lists_shapes_summary_and_verdict() -> None:
@@ -785,7 +805,7 @@ def test_main_numbers_the_flat_session_and_keeps_verdict_output(
     stdout, stderr = capsys.readouterr()
     assert stdout == (tmp_path / "benchmark-ab.txt").read_text()
     assert "PASS: rfdetr median ratio 0.880" in stdout
-    assert "PASS: wide worst ratio 0.880" in stdout
+    assert "PASS: wide median ratio 0.880, worst ratio 0.880" in stdout
     labels = ["reference", "candidate", "reference repeat"]
     names = [(preset, label) for preset in ab.PRESETS for label in labels]
     assert stderr.splitlines() == [
@@ -828,16 +848,25 @@ def test_main_keeps_a_measured_verdict_successful(
         },
     )
     assert _main(tmp_path, "rfdetr,wide") == 0
-    assert f"{verdict}: wide worst ratio {ratio:.3f}" in (tmp_path / "benchmark-ab.txt").read_text()
+    assert (
+        f"{verdict}: wide median ratio {ratio:.3f}, worst ratio {ratio:.3f}"
+        in (tmp_path / "benchmark-ab.txt").read_text()
+    )
 
 
 @pytest.mark.parametrize(
     ("gain_presets", "wide_median", "rfdetr_worst", "wide_verdict", "rfdetr_verdict"),
     [
-        pytest.param("wide", 0.90, 1.03, "PASS", "PASS: rfdetr worst ratio 1.030", id="wide-at-threshold"),
-        pytest.param("wide", 0.91, 1.03, "FAIL", "PASS: rfdetr worst ratio 1.030", id="wide-misses-threshold"),
-        pytest.param("wide", 0.90, 1.04, "PASS", "FAIL: rfdetr worst ratio 1.040", id="one-slow-rfdetr-shape"),
-        pytest.param("rfdetr,wide", 0.90, 1.04, "PASS", "PASS: rfdetr median ratio 0.890", id="both-gain"),
+        pytest.param(
+            "wide", 0.90, 1.10, "PASS", "PASS: rfdetr median ratio 0.890, worst ratio 1.100", id="wide-at-threshold"
+        ),
+        pytest.param(
+            "wide", 0.91, 1.10, "FAIL", "PASS: rfdetr median ratio 0.890, worst ratio 1.100", id="wide-misses-threshold"
+        ),
+        pytest.param(
+            "wide", 0.90, 1.11, "PASS", "FAIL: rfdetr median ratio 0.890, worst ratio 1.110", id="one-slow-rfdetr-shape"
+        ),
+        pytest.param("rfdetr,wide", 0.90, 1.11, "PASS", "PASS: rfdetr median ratio 0.890 (gain", id="both-gain"),
     ],
 )
 def test_main_applies_the_selected_gate_to_each_preset(
