@@ -226,7 +226,7 @@ The `readme` preset ran through Modal with full validation (`validation=full`) a
 - **`first, cached`** is the first call of a fresh process whose Triton cache already holds the compiled kernels (a throwaway process compiles into the cache first, then the measured process starts fresh). It includes loading the kernels from disk and the first launch. The private adapter is slower than SciPy for every transpose and direct case. For the square case it is faster on A100 and H100 and slower on L4.
 - **`warm`** is the median of the timed repetitions after warm-up, the number that matters in a loop. It comes from the same run as the `first, cached` row of that GPU, so SciPy and Triton ran on the same host.
 
-| GPU / timing         | SciPy CPU (ms)       | Private Triton adapter (ms) | SciPy / private Triton  |
+| GPU / timing         | SciPy CPU [ms]       | Private Triton adapter [ms] | SciPy / private Triton  |
 | -------------------- | -------------------- | --------------------------- | ----------------------- |
 | L4 (first, cached)   | 74.0 / 783.8 / 426.2 | 1196.5 / 1208.3 / 1230.0    | 0.06x / 0.65x / 0.35x   |
 | L4 (warm)            | 71.6 / 785.1 / 422.4 | 1.4 / 6.9 / 3.6             | 51.1x / 113.8x / 117.3x |
@@ -247,7 +247,7 @@ SciPy ran on the Modal host CPU. The harness records its identity in `run_metada
 
 The table compares first-call medians from separate fresh-process runs with empty and populated Triton caches. Each cell lists `transpose / square / direct` in milliseconds. The difference estimates the change in end-to-end first-call latency across the two cache states.
 
-| GPU  | First call, empty cache (ms) | First call, cached (ms)  | Empty minus populated (ms) |
+| GPU  | First call, empty cache [ms] | First call, cached [ms]  | Empty minus populated [ms] |
 | ---- | ---------------------------- | ------------------------ | -------------------------- |
 | L4   | 2653.4 / 2407.2 / 2493.6     | 1196.5 / 1208.3 / 1230.0 | 1457 / 1199 / 1264         |
 | A100 | 1604.2 / 1378.2 / 1443.3     | 382.4 / 398.2 / 397.8    | 1222 / 980 / 1046          |
@@ -263,7 +263,7 @@ Both tables time the public `batch_linear_assignment` call with full validation 
 
 #### Wide shapes
 
-| `batch x workers x tasks` | 0.1.0 (ms)            | 0.2.0 (ms)            | develop (ms)          |
+| `batch x workers x tasks` | 0.1.0 [ms]            | 0.2.0 [ms]            | develop [ms]          |
 | ------------------------- | --------------------- | --------------------- | --------------------- |
 | `208 x 300 x 300`         | 8.54 / 13.80 / 7.32   | 7.18 / 11.14 / 5.86   | 5.91 / 8.69 / 4.81    |
 | `208 x 300 x 600`         | 4.94 / 6.15 / 3.15    | 2.89 / 3.02 / 1.95    | 2.75 / 2.75 / 1.79    |
@@ -275,7 +275,7 @@ Both tables time the public `batch_linear_assignment` call with full validation 
 
 RF-DETR matches `300` queries against a small number of targets. Each row is the mean time over the six shapes with those target counts, over batches of `52`, `208` and `624`.
 
-| targets per image     | 0.1.0 (ms)         | 0.2.0 (ms)         | develop (ms)       |
+| targets per image     | 0.1.0 [ms]         | 0.2.0 [ms]         | develop [ms]       |
 | --------------------- | ------------------ | ------------------ | ------------------ |
 | `1`, `2`              | 0.52 / 0.34 / 0.29 | 0.42 / 0.27 / 0.24 | 0.44 / 0.27 / 0.25 |
 | `5`, `10`             | 0.67 / 0.38 / 0.34 | 0.52 / 0.33 / 0.28 | 0.55 / 0.32 / 0.29 |
@@ -303,7 +303,7 @@ The latest recorded test runs are GitHub Actions runs `45293142742` (A10, A10G) 
 
 Evidence captured on 2026-08-20 at commit `eee95ffc` (`perf(triton): terminate completed augmentations early`). These rows use an older harness, so they are not directly comparable with the current measurements. `first, shared` is the first call for that case in the shared benchmark process. It is not an isolated compilation measurement: earlier shapes and dtypes can populate driver, process, and Triton disk caches. The three notebooks also predate the fresh-process benchmark-integrity harness described below, so these measurements are provisional author-run evidence rather than the final cold-performance record, and they carry no self-authenticating JSONL provenance.
 
-| GPU / timing             | SciPy CPU (ms)       | Triton (ms)      | SciPy / Triton          |
+| GPU / timing             | SciPy CPU [ms]       | Triton [ms]      | SciPy / Triton          |
 | ------------------------ | -------------------- | ---------------- | ----------------------- |
 | L4 (first, shared)       | 71.8 / 788.6 / 421.9 | 1.0 / 7.6 / 4.3  | ~71.8x / 103.8x / 98.1x |
 | L4 (warm)                | 71.3 / 782.5 / 422.8 | 1.0 / 7.6 / 4.4  | 71.3x / 103.5x / 96.4x  |
@@ -466,7 +466,7 @@ This fork carries no CUDA sources, so the legacy kernel can only be measured fro
 
 The following author-run batch-208 FP32 comparison uses the same `transpose / square / direct` ordering as the main table. Ratios above `1.0x` mean Triton is faster; values are rounded to one decimal, and `~` marks ratios derived from separately displayed legacy and current-package timings.
 
-| GPU / timing             | Legacy v0.0.6 (ms)   | Triton (ms)      | Legacy / Triton          |
+| GPU / timing             | Legacy v0.0.6 [ms]   | Triton [ms]      | Legacy / Triton          |
 | ------------------------ | -------------------- | ---------------- | ------------------------ |
 | T4 (first, shared)       | 37.0 / 879.5 / 273.9 | —                | —                        |
 | T4 (warm)                | 37.7 / 738.6 / 272.6 | —                | —                        |
