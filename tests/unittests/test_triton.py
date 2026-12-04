@@ -488,6 +488,27 @@ def test_batch_linear_assignment_compiled_offsets_stay_exact_past_two_to_the_31_
     assert torch.equal(actual[-4:].cpu(), _scipy_assignment(cost[-4:]))
 
 
+@pytest.mark.parametrize("tasks", [pytest.param(32_767, id="int32-key"), pytest.param(32_768, id="int64-key")])
+def test_batch_linear_assignment_compiled_keeps_ties_exact_at_the_wide_key_boundary(
+    triton_backend_device: tuple[object, torch.device], tasks: int
+) -> None:
+    """Prevent a too-narrow column-selection key from moving a tie once the key no longer fits in 32 bits.
+
+    The first search step of each problem ties the first column, which then sits at the last scan
+    position and carries the largest key the kernel can build. A wrapped key would pick another column.
+    """
+    backend, device = triton_backend_device
+    cost = torch.ones((2, 2, tasks))
+    # The second problem ties only the two ends of the scan order, with every column between them dearer.
+    cost[1, :, 1:-1] = 2.0
+    expected = _scipy_assignment(cost)
+
+    with torch.cuda.device(device):
+        actual = backend.batch_linear_assignment(cost.to(device)).cpu()
+
+    assert torch.equal(actual, expected)
+
+
 @pytest.mark.parametrize("offset", [1.0, 1e2, 1e4, 1e6])
 @pytest.mark.parametrize("size", [32, 100, 256])
 def test_batch_linear_assignment_compiled_float32_offsets_match_scipy(
