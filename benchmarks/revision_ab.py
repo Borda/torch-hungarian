@@ -46,6 +46,11 @@ RUN_LABEL = "revision-ab"
 PRESETS = ("rfdetr", "wide")
 DEFAULT_GAIN_PRESETS = ("rfdetr",)
 
+#: Limits for a preset that need not gain: strict on its median ratio, looser on its slowest shape,
+#: because a single shape moves far more between sessions than the median does.
+DEFAULT_MEDIAN_GUARD = 1.02
+DEFAULT_GUARD = 1.10
+
 #: The workload each gated preset must cover before a verdict can pass. It is defined here, not read
 #: from the measured revision's script, because an old or altered revision could silently shrink its own
 #: preset and every pass would then omit the same shapes. ``test_benchmark.py`` pins it to the script.
@@ -346,18 +351,23 @@ def is_complete(comparison: Comparison) -> bool:
 
 
 def verdict(
-    comparison: Comparison, gain_threshold: float, guard: float, gain_presets: tuple[str, ...] = DEFAULT_GAIN_PRESETS
+    comparison: Comparison,
+    gain_threshold: float,
+    guard: float,
+    gain_presets: tuple[str, ...] = DEFAULT_GAIN_PRESETS,
+    median_guard: float = DEFAULT_MEDIAN_GUARD,
 ) -> str:
     """State whether a comparison meets its preset's gain or guard requirement.
 
     Each selected preset's gain must exceed the median absolute per-shape reference drift. Other presets
-    use the worst candidate ratio. A subset of any preset's workload, whether the passes disagree or
-    all omit the same shapes, only supports a diagnostic table.
+    must keep the median candidate ratio within ``median_guard`` and the worst one within ``guard``. A
+    subset of any preset's workload, whether the passes disagree or all omit the same shapes, only
+    supports a diagnostic table.
     """
     if not is_complete(comparison):
         return f"INCOMPLETE: {comparison.preset} lacks full matched shape coverage"
+    median = statistics.median(comparison.candidate.values())
     if comparison.preset in gain_presets:
-        median = statistics.median(comparison.candidate.values())
         drift = statistics.median(abs(ratio - 1.0) for ratio in comparison.repeat.values())
         gain = 1.0 - median
         passed = median <= gain_threshold and gain > drift
@@ -366,11 +376,19 @@ def verdict(
             f"(gain {gain * 100:.1f}%, needs at most {gain_threshold:.2f} and more than the drift {drift * 100:.1f}%)"
         )
     worst = max(comparison.candidate.values())
-    return f"{'PASS' if worst <= guard else 'FAIL'}: {comparison.preset} worst ratio {worst:.3f} (needs at most {guard:.2f})"
+    passed = median <= median_guard and worst <= guard
+    return (
+        f"{'PASS' if passed else 'FAIL'}: {comparison.preset} median ratio {median:.3f}, worst ratio {worst:.3f} "
+        f"(needs at most {median_guard:.2f} and {guard:.2f})"
+    )
 
 
 def format_comparison(
-    comparison: Comparison, gain_threshold: float, guard: float, gain_presets: tuple[str, ...] = DEFAULT_GAIN_PRESETS
+    comparison: Comparison,
+    gain_threshold: float,
+    guard: float,
+    gain_presets: tuple[str, ...] = DEFAULT_GAIN_PRESETS,
+    median_guard: float = DEFAULT_MEDIAN_GUARD,
 ) -> str:
     """Render one preset's per-shape ratios, the summary line and the verdict as plain text."""
     which = "" if comparison.label == "candidate" else f" ({comparison.label})"
@@ -388,7 +406,7 @@ def format_comparison(
     if missing := missing_shapes(comparison):
         shapes = ", ".join(" x ".join(map(str, shape)) for shape in missing)
         lines.append(f"Shapes outside the {comparison.preset} workload or missing from it: {shapes}")
-    lines.append(verdict(comparison, gain_threshold, guard, gain_presets))
+    lines.append(verdict(comparison, gain_threshold, guard, gain_presets, median_guard))
     return "\n".join(lines)
 
 
@@ -588,7 +606,18 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
         help="comma-separated subset of --presets that must show a gain (default: %(default)s)",
     )
     parser.add_argument("--gain-threshold", type=float, default=0.90, help="largest median ratio that counts as a gain")
-    parser.add_argument("--guard", type=float, default=1.03, help="largest ratio any other preset may show")
+    parser.add_argument(
+        "--median-guard",
+        type=float,
+        default=DEFAULT_MEDIAN_GUARD,
+        help="largest median ratio any other preset may show (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--guard",
+        type=float,
+        default=DEFAULT_GUARD,
+        help="largest single-shape ratio any other preset may show (default: %(default)s)",
+    )
     parser.add_argument("--repo-url", default=REPO_URL)
     parser.add_argument("--output-dir", type=Path, default=Path("test-outputs"))
     arguments = parser.parse_args(argv)
@@ -700,7 +729,13 @@ def main(argv: list[str] | None = None) -> int:
             for position in range(1, len(runs) - 1):
                 comparison = compare(preset, medians[0], medians[position], medians[-1], runs[position].label)
                 sections.append(
-                    format_comparison(comparison, arguments.gain_threshold, arguments.guard, arguments.gain_presets)
+                    format_comparison(
+                        comparison,
+                        arguments.gain_threshold,
+                        arguments.guard,
+                        arguments.gain_presets,
+                        arguments.median_guard,
+                    )
                 )
                 if not is_complete(comparison):
                     incomplete.append(f"{preset} ({runs[position].label})")
