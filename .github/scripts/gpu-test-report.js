@@ -36,7 +36,7 @@ const RULED_TOTALS = new RegExp(String.raw`^=+ (${TOTALS}) =+$`);
 // With `-q` pytest prints no header, and its totals are a bare last line.
 const BARE_TOTALS = new RegExp(String.raw`^(${TOTALS})$`);
 // A passed test in the totals. A non-strict XPASS counts, as it does in the runner's own pass gate.
-const PASSED_COUNT = /\b\d+ x?passed\b/;
+const PASSED_COUNT = /(?:^|, )0*[1-9]\d* x?passed(?=,|$)/;
 // The Modal runner writes this line after pytest's output when the run passed no test.
 const NO_TEST_PASSED = /^NO TEST PASSED: /;
 // CPython writes the first when the process dies and the second for an error it could only report while shutting down.
@@ -96,13 +96,13 @@ function summaryLine(output) {
   const after = lines.slice(last + 1);
   if (after.some(line => FATAL_ERROR.test(line))) return '';
   if (!headed && after.length && !SHUTDOWN_NOTICE.test(after[0])) return '';
-  return clip(form.exec(lines[last])[1], SUMMARY_CHARS);
+  return form.exec(lines[last])[1];
 }
 
 /** What a leg's log fails to prove, as a heading label, or null when its totals record a passed test. */
 function missingEvidence(summary) {
   if (!summary) return 'pytest summary missing';
-  return PASSED_COUNT.test(summary) ? null : 'no test passed';
+  return PASSED_COUNT.test(summary.split(' in ', 1)[0]) ? null : 'no test passed';
 }
 
 /**
@@ -124,7 +124,7 @@ function buildSection({ devices, result, outputDir }) {
   const missing = missingEvidence(summary);
   const top = missing ? missingHeading(result, legTitle(devices), missing) : heading(result, legTitle(devices));
   const line = summary
-    ? `**Summary:** ${inlineCode(summary)}`
+    ? `**Summary:** ${inlineCode(clip(summary, SUMMARY_CHARS))}`
     : '**Summary:** the log has no pytest summary line; pytest may not have finished, see the log.';
   return { body: `### ${top}\n\n${line}\n\n`, text: log, lacksEvidence: missing !== null };
 }

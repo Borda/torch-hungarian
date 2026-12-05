@@ -208,6 +208,9 @@ for (const [totals, top] of [
   ['1 skipped, 2 deselected in 0.00s', '⚠️ 1 GPU — no test passed'],
   ['no tests ran in 0.00s', '⚠️ 1 GPU — no test passed'],
   ['2 xfailed in 0.00s', '⚠️ 1 GPU — no test passed'],
+  ['0 passed, 1 skipped in 0.01s', '⚠️ 1 GPU — no test passed'],
+  ['0 xpassed in 0.01s', '⚠️ 1 GPU — no test passed'],
+  ['1 skipped in 0.01s (1 passed)', '⚠️ 1 GPU — no test passed'],
   ['1 xpassed in 0.00s', '✅ 1 GPU'],
   ['3 passed, 1 skipped in 0.00s', '✅ 1 GPU'],
 ]) {

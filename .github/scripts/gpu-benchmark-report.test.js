@@ -270,6 +270,27 @@ test('buildReport reads an empty results table as a missing one', () => {
   assert.match(body, /### ⚠️ Preset `wide` — results table missing\n/);
 });
 
+test('buildReport warns on table placeholders from older benchmark runners', () => {
+  const dir = outputs({
+    'benchmark-wide.txt': 'GPU: NVIDIA L4 (requested L4)\n\nThe benchmark printed no results table; see the run log.\n',
+    'benchmark-wide.jsonl': jsonl([measured]),
+  });
+  const { body, comment } = build({ presets: ['wide'], presetResults: { wide: 'success' }, outputDir: dir });
+  for (const text of [body, comment]) {
+    assert.match(text, /^## ⚠️ GPU benchmark results/);
+    assert.match(text, /### ⚠️ Preset `wide` — results table missing/);
+  }
+});
+
+test('buildReport warns on a legacy placeholder without a device heading', () => {
+  const dir = outputs({
+    'benchmark-ab.txt': 'The comparison printed no table; see the run log.\n',
+    'benchmark-ab.jsonl': jsonl([measured]),
+  });
+  const { body } = build({ presets: ['ab'], presetResults: { ab: 'success' }, outputDir: dir });
+  assert.match(body, /### ⚠️ Preset `ab` — results table missing/);
+});
+
 test('buildReport lists up to 100 unmeasured records per preset in an oversized run summary', () => {
   const counts = { rfdetr: 3000, wide: 150, readme: 2 };
   const files = {};

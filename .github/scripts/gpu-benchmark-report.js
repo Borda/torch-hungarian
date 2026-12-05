@@ -305,10 +305,13 @@ async function readPresetResults({ github, context, core }) {
 function readPreset({ preset, result, outputDir }) {
   const jsonl = readTextIfPresent(path.join(outputDir, `benchmark-${preset}.jsonl`));
   const table = readTextIfPresent(path.join(outputDir, `benchmark-${preset}.txt`));
+  const content = table?.trim();
+  // Earlier workload revisions wrote a device heading and a placeholder instead of omitting the table.
+  const placeholder = /^(?:GPU: [^\r\n]+\r?\n\r?\n)?(?:The benchmark printed no results table|The comparison printed no table); see the run log\.$/;
   return {
     preset,
     result,
-    table: table?.trim() ? table : null,
+    table: content && !placeholder.test(content) ? table : null,
     records: jsonl === null ? null : parseRecords(jsonl),
   };
 }

@@ -297,3 +297,17 @@ def test_local_entrypoint_never_exits_zero_for_a_failed_run(
     with pytest.raises(SystemExit) as raised:
         runner.main()
     assert raised.value.code == 1
+
+
+def test_benchmark_output_omits_table_when_stdout_is_blank(
+    load_runner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Remove any old table while retaining the records after a run without table output."""
+    runner = load_runner()
+    monkeypatch.setattr(runner, "BENCHMARK_OUTPUT_DIR", tmp_path)
+    output = tmp_path / "benchmark-wide.txt"
+    output.write_text("stale table", encoding="utf-8")
+    result = {"pytest_output": '{"status": "measured"}\n', "summary": " \n", "device": "L4"}
+    assert runner._save_benchmark_outputs("wide", result, "No table") is None
+    assert not output.exists()
+    assert output.with_suffix(".jsonl").read_text(encoding="utf-8") == result["pytest_output"]

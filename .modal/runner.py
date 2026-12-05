@@ -598,16 +598,16 @@ def _require_single_benchmark_gpu() -> None:
         )
 
 
-def _save_benchmark_outputs(name: str, result: RunResult, no_table: str) -> Path:
+def _save_benchmark_outputs(name: str, result: RunResult, no_table: str) -> Path | None:
     """Save a benchmark run's records and table next to the checkout, headed by the device it ran on.
 
     Args:
         name: Preset name in the file names, such as ``rfdetr`` or ``ab``.
         result: What the remote run returned.
-        no_table: Table text to save when the run printed none.
+        no_table: Diagnostic to print when the run produced no table.
 
     Returns:
-        The path of the saved table.
+        The saved table's path, or None when no table was produced.
     """
     output = BENCHMARK_OUTPUT_DIR / f"benchmark-{name}.jsonl"
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -615,7 +615,13 @@ def _save_benchmark_outputs(name: str, result: RunResult, no_table: str) -> Path
     summary = output.with_suffix(".txt")
     label = f"GPU: {result.get('device', 'unknown')} (requested {BENCHMARK_GPU})"
     gate_failure = result.get("gate_failure")
-    table = f"GPU gate failed: {gate_failure}\n" if gate_failure else result.get("summary") or no_table
+    table = result.get("summary") or ""
+    if gate_failure or not table.strip():
+        # This directory can be reused locally. A stale table must not be uploaded with the new records.
+        summary.unlink(missing_ok=True)
+        diagnostic = f"GPU gate failed: {gate_failure}" if gate_failure else no_table.rstrip()
+        print(f"{label}\n{diagnostic}\nSaved records to: {output}")
+        return None
     summary.write_text(f"{label}\n\n{table}")
     print(f"{label}\nSaved records to: {output} and the table to: {summary}")
     return summary
@@ -641,7 +647,7 @@ def _dispatch_revision_ab(reference: str, benchmark_args: str) -> None:
 
     summary = _save_benchmark_outputs(AB_PRESET, result, "The comparison printed no table; see the run log.\n")
     if not result["success"]:
-        if result["returncode"] and not result.get("gate_failure"):
+        if summary is not None and result["returncode"] and not result.get("gate_failure"):
             print(f"The comparison exited with code {result['returncode']}; see the verdict lines in {summary}.")
         sys.exit(result.get("gate_failure") or result["returncode"] or "The comparison produced no records")
     print("The comparison passed its provenance and parity checks; read the verdict lines in the tables.")

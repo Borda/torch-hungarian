@@ -294,6 +294,60 @@ class TestAbsolutize:
         """A quoted fence ends with its quote, and definitions that follow each other are all rewritten."""
         assert rewriter.absolutize(text, "org/repo", "abc123", checkout)[0] == expected
 
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            pytest.param(
+                r"Example \<!-- [License](LICENSE) -->",
+                rf"Example \<!-- [License]({BLOB}/LICENSE) -->",
+                id="escaped-comment-opener",
+            ),
+            pytest.param(
+                '[a](LICENSE "<!--") [b](LICENSE "-->")',
+                f'[a]({BLOB}/LICENSE "<!--") [b]({BLOB}/LICENSE "-->")',
+                id="comment-delimiters-in-inline-titles",
+            ),
+            pytest.param(
+                r'[License](LICENSE "Say \"hello\"")',
+                rf'[License]({BLOB}/LICENSE "Say \"hello\"")',
+                id="escaped-quote-in-inline-title",
+            ),
+            pytest.param(
+                '[License](LICENSE "title on\ntwo lines")',
+                f'[License]({BLOB}/LICENSE "title on\ntwo lines")',
+                id="multiline-inline-title",
+            ),
+            pytest.param(
+                '[a]: LICENSE "<!--"\n[b]: LICENSE "-->"\n',
+                f'[a]: {BLOB}/LICENSE "<!--"\n[b]: {BLOB}/LICENSE "-->"\n',
+                id="comment-delimiters-in-reference-titles",
+            ),
+            pytest.param(
+                '[a]: LICENSE\n"<!--"\n[b]: LICENSE\n"-->"\n',
+                f'[a]: {BLOB}/LICENSE\n"<!--"\n[b]: {BLOB}/LICENSE\n"-->"\n',
+                id="comment-delimiters-in-following-title-lines",
+            ),
+            pytest.param(
+                "[x]( <missing.md> unfinished)\n",
+                "[x]( <missing.md> unfinished)\n",
+                id="unquoted-title-is-plain-text",
+            ),
+        ],
+    )
+    def test_respects_comment_delimiters_and_complete_link_syntax(
+        self, rewriter: ModuleType, checkout: Path, text: str, expected: str
+    ) -> None:
+        """Rewrite rendered links and leave malformed link syntax unchanged."""
+        assert rewriter.absolutize(text, "org/repo", "abc123", checkout)[0] == expected
+
+    def test_rejects_symlink_to_target_outside_checkout(self, rewriter: ModuleType, checkout: Path) -> None:
+        """A relative link cannot point through a symlink to an existing external file."""
+        outside = checkout.parent / "outside.svg"
+        outside.write_text("<svg/>", encoding="utf-8")
+        (checkout / "asset.svg").symlink_to(outside)
+        with pytest.raises(FileNotFoundError, match="README links to"):
+            rewriter.absolutize("![Asset](asset.svg)", "org/repo", "abc123", checkout)
+
     def test_rewrites_destination_with_balanced_parentheses(self, rewriter: ModuleType, checkout: Path) -> None:
         """A bare destination may hold balanced parentheses, which belong to the path."""
         (checkout / "docs" / "assets" / "chart(1).svg").write_text("<svg/>")

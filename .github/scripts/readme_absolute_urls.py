@@ -56,13 +56,23 @@ _HTML_ATTRIBUTE = re.compile(r'\b(?:src|href)="(?P<target>[^"]+)"')
 # A link destination: `<path>` with no line break, bracket or backslash inside, or a bare run with no space,
 # control character, angle bracket or backslash, holding parentheses only as balanced pairs one level deep.
 _DESTINATION = r"(?:<(?P<angle>[^<>\n\\]+)>|(?P<bare>(?:[^\s()<>\\]|\([^\s()<>\\]*\))+))"
-# `](` and the destination of an inline link or image. Spaces or tabs and at most one line ending may come
-# before it, the next line repeating any blockquote markers; a space, a line ending or `)` must follow it.
-_INLINE_LINK = re.compile(r"\]\([ \t]*(?:\r?\n(?: {0,3}>[ \t]?)*[ \t]*)?" + _DESTINATION + r"(?=[ \t\r\n)])")
-# `[label]: destination` and an optional title, read from a paragraph's first lines without blockquote markers.
-# The destination may follow on the next line. A `[^note]:` footnote is not a link, and a line with anything
-# but a title after the destination is ordinary text rather than a definition.
-_TITLE = r"(?:\"[^\"\n]*\"|'[^'\n]*'|\([^()\n]*\))"
+# A title may follow a destination in the same paragraph.
+_TITLE_CONTENT = (
+    r"""(?:"(?:\\[^\r\n]|[^"\\{breaks}])*"|'(?:\\[^\r\n]|[^'\\{breaks}])*'|\((?:\\[^\r\n]|[^()\\{breaks}])*\))"""
+)
+_TITLE = _TITLE_CONTENT.format(breaks=r"\r\n")
+_INLINE_TITLE = _TITLE_CONTENT.format(breaks="")
+_LINK_SPACE = r"[ \t]*(?:\r?\n(?: {0,3}>[ \t]?)*[ \t]*)?"
+_INLINE_LINK = re.compile(
+    r"\]\("
+    + _LINK_SPACE
+    + _DESTINATION
+    + rf"(?:(?=[ \t\r\n]){_LINK_SPACE}(?P<title>{_INLINE_TITLE}))?"
+    + _LINK_SPACE
+    + r"\)"
+)
+# A reference definition starts its paragraph or follows another definition. Its destination may follow
+# on the next line, and only a valid title may follow the destination. A footnote is not a link.
 _DEFINITION = re.compile(
     r" {0,3}\[(?!\^)(?:[^\]\\\n]|\\.)+\]:[ \t]*\n?[ \t]*"
     + _DESTINATION
@@ -70,7 +80,6 @@ _DEFINITION = re.compile(
 )
 # A definition's title may stand alone on the line after its destination.
 _TITLE_LINE = re.compile(rf"[ \t]*{_TITLE}[ \t]*")
-_HTML_COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
 # An HTML comment block starts on a line that opens with `<!--` and ends on the line holding `-->`.
 _COMMENT_OPEN = re.compile(r" {0,3}<!--")
 # A blockquote marker: up to three spaces, `>` and one optional space or tab.
@@ -407,13 +416,20 @@ def _code_spans(text: str, start: int, end: int) -> list[tuple[int, int]]:
     return spans
 
 
-def _html_comments(text: str, start: int, end: int, spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
-    """Find the HTML comments in ``text[start:end]``, a stretch with no code block, that open outside a code span."""
-    return [
-        comment.span()
-        for comment in _HTML_COMMENT.finditer(text, start, end)
-        if not any(span_start <= comment.start() < span_end for span_start, span_end in spans)
-    ]
+def _html_comments(text: str, start: int, end: int, literals: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Find closed comments whose openers are outside code and titles and are not escaped."""
+    comments = []
+    position = start
+    while (opener := text.find("<!--", position, end)) != -1:
+        position = opener + len("<!--")
+        if _escaped(text, opener) or _overlaps(literals, opener, opener + 1):
+            continue
+        closer = text.find("-->", position, end)
+        if closer == -1:
+            break
+        position = closer + len("-->")
+        comments.append((opener, position))
+    return comments
 
 
 def _merged(ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
@@ -444,28 +460,38 @@ class _Layout:
         blocks: list[tuple[int, int]] = []
         spans: list[tuple[int, int]] = []
         comments: list[tuple[int, int]] = []
-        prose_start = 0
         for match in _LINE.finditer(text):
             content = match[0].rstrip("\r\n")
             kind, offset, starts = reader.read(content)
             self.lines.append(_Line(match.start(), match.start() + offset, content[offset:], kind, starts))
             if kind is _LineKind.CODE:
-                self._add_prose(text, (prose_start, match.start()), spans, comments)
                 blocks.append(match.span())
-                prose_start = match.end()
-        self._add_prose(text, (prose_start, len(text)), spans, comments)
+
         self._line_starts = [line.start for line in self.lines]
+        self.definitions = list(_reference_definitions(self.lines))
+        self.inline_links: list[re.Match[str]] = []
+        titles = [title for _, title in self.definitions if title is not None]
+        prose_start = 0
+        for start, end in [*blocks, (len(text), len(text))]:
+            links = [
+                match
+                for match in _INLINE_LINK.finditer(text, prose_start, start)
+                if self._one_paragraph(match.start(), match.end() - 1)
+            ]
+            self.inline_links.extend(links)
+            inline_titles = [match.span("title") for match in links if match["title"] is not None]
+            found = _code_spans(text, prose_start, start)
+            spans.extend(found)
+            comments.extend(_html_comments(text, prose_start, start, _merged([*found, *titles, *inline_titles])))
+            prose_start = end
         self._hidden = _merged([*blocks, *spans, *comments])
         self._unrendered = _merged([*blocks, *comments])
 
-    @staticmethod
-    def _add_prose(
-        text: str, stretch: tuple[int, int], spans: list[tuple[int, int]], comments: list[tuple[int, int]]
-    ) -> None:
-        """Collect the code spans and HTML comments of a stretch between code blocks."""
-        found = _code_spans(text, *stretch)
-        spans.extend(found)
-        comments.extend(_html_comments(text, *stretch, found))
+    def _one_paragraph(self, start: int, end: int) -> bool:
+        """Tell whether each line after the start of an inline link continues the same paragraph."""
+        first = bisect.bisect_right(self._line_starts, start)
+        last = bisect.bisect_right(self._line_starts, end)
+        return all(line.continues_paragraph for line in self.lines[first:last])
 
     def hides(self, start: int, end: int, *, spans: bool = True) -> bool:
         """Tell whether code or an HTML comment lies within ``text[start:end]``.
@@ -477,28 +503,18 @@ class _Layout:
         """
         return _overlaps(self._hidden if spans else self._unrendered, start, end)
 
-    def continues_paragraph(self, offset: int) -> bool:
-        """Tell whether the line holding ``offset`` continues the paragraph above it."""
-        return self.lines[bisect.bisect_right(self._line_starts, offset) - 1].continues_paragraph
-
 
 def _destination(match: re.Match[str]) -> tuple[int, int]:
     """Return the span of the destination a link or definition match holds, without its angle brackets."""
     return match.span("angle" if match["angle"] is not None else "bare")
 
 
-def _inline_targets(text: str, layout: _Layout) -> Iterator[tuple[int, int]]:
-    """Yield the destinations of inline links and images outside code and comments.
-
-    A destination on the line after ``](`` counts only when that line continues the same paragraph.
-    """
-    for match in _INLINE_LINK.finditer(text):
+def _inline_targets(layout: _Layout) -> Iterator[tuple[int, int]]:
+    """Yield the destinations of complete inline links and images outside code and comments."""
+    for match in layout.inline_links:
         start, end = _destination(match)
-        if layout.hides(match.start(), end):
-            continue
-        if "\n" in text[match.start() : start] and not layout.continues_paragraph(start):
-            continue
-        yield start, end
+        if not layout.hides(match.start(), end):
+            yield start, end
 
 
 def _attribute_targets(text: str, layout: _Layout) -> Iterator[tuple[int, int]]:
@@ -508,13 +524,8 @@ def _attribute_targets(text: str, layout: _Layout) -> Iterator[tuple[int, int]]:
             yield match.span("target")
 
 
-def _read_definition(lines: list[_Line], index: int) -> tuple[tuple[int, int], int] | None:
-    """Read a reference definition that starts on ``lines[index]``.
-
-    Returns:
-        The destination's span in the text and how many lines the definition takes, a title on a line
-        of its own included, or None when the line does not start a definition.
-    """
+def _read_definition(lines: list[_Line], index: int) -> tuple[tuple[int, int], tuple[int, int] | None, int] | None:
+    """Read a reference definition's destination span, optional title span and line count."""
     first = lines[index]
     following = lines[index + 1] if index + 1 < len(lines) and lines[index + 1].continues_paragraph else None
     text = first.text if following is None else f"{first.text}\n{following.text}"
@@ -527,19 +538,20 @@ def _read_definition(lines: list[_Line], index: int) -> tuple[tuple[int, int], i
     else:
         assert following is not None
         used, shift = 2, following.content_start - len(first.text) - 1
+    title = None
     after = index + used
-    if match["title"] is None and after < len(lines) and lines[after].continues_paragraph:
-        used += bool(_TITLE_LINE.fullmatch(lines[after].text))
-    return (start + shift, end + shift), used
+    if match["title"] is not None:
+        title_start, title_end = match.span("title")
+        title = title_start + shift, title_end + shift
+    elif after < len(lines) and lines[after].continues_paragraph and _TITLE_LINE.fullmatch(lines[after].text):
+        line = lines[after]
+        title = line.content_start, line.content_start + len(line.text)
+        used += 1
+    return (start + shift, end + shift), title, used
 
 
-def _definition_targets(layout: _Layout) -> Iterator[tuple[int, int]]:
-    """Yield the destinations of reference definitions outside code blocks and comments.
-
-    A definition starts a paragraph or follows another definition in it; a paragraph line after any
-    other text is text, even when it reads like a definition.
-    """
-    lines = layout.lines
+def _reference_definitions(lines: list[_Line]) -> Iterator[tuple[tuple[int, int], tuple[int, int] | None]]:
+    """Yield definition destination and title spans at the start of a Markdown paragraph."""
     index = 0
     may_define = False
     while index < len(lines):
@@ -549,8 +561,14 @@ def _definition_targets(layout: _Layout) -> Iterator[tuple[int, int]]:
             may_define = False
             index += 1
             continue
-        target, used = found
+        target, title, used = found
         index += used
+        yield target, title
+
+
+def _definition_targets(layout: _Layout) -> Iterator[tuple[int, int]]:
+    """Yield reference destinations outside code blocks and comments."""
+    for target, _ in layout.definitions:
         # A title's backticks are literal text, so only code blocks and comments can hide a definition.
         if not layout.hides(*target, spans=False):
             yield target
@@ -560,7 +578,12 @@ def _absolute_target(target: str, repo: str, ref: str, root: Path) -> str:
     """Return the absolute URL for a relative target that exists under ``root``."""
     path, _ = _split_target(target)
     outside = path == ".." or path.startswith(("../", "/"))
-    if outside or not (root / path).exists():
+    try:
+        # Checking existence alone follows symlinks without enforcing the checkout boundary.
+        exists_under_root = not outside and (root / path).resolve(strict=True).is_relative_to(root.resolve())
+    except (OSError, RuntimeError):
+        exists_under_root = False
+    if not exists_under_root:
         raise FileNotFoundError(f"README links to {target!r}, which does not exist under {root}")
     return absolute_url(target, repo, ref)
 
@@ -597,7 +620,7 @@ def absolutize(text: str, repo: str, ref: str, root: Path) -> tuple[str, list[tu
         []
     """
     layout = _Layout(text)
-    targets = sorted({*_inline_targets(text, layout), *_attribute_targets(text, layout), *_definition_targets(layout)})
+    targets = sorted({*_inline_targets(layout), *_attribute_targets(text, layout), *_definition_targets(layout)})
     pieces: list[str] = []
     replaced: list[tuple[str, str]] = []
     position = 0
