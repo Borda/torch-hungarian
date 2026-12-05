@@ -95,6 +95,38 @@ def test_benchmark_refuses_a_gpu_list(load_runner, dispatch: str) -> None:
             runner._dispatch_revision_ab(COMMIT, "")
 
 
+@pytest.mark.parametrize("dispatch", ["benchmark", "ab"])
+def test_benchmark_refuses_more_than_one_device(load_runner, monkeypatch: pytest.MonkeyPatch, dispatch: str) -> None:
+    """A benchmark measures one device, so a device count such as L4:2 would only add idle GPUs to the run."""
+    runner = load_runner(MODAL_GPU="L4:2")
+    monkeypatch.setattr(
+        runner.subprocess, "run", lambda command, **kwargs: subprocess.CompletedProcess(command, 0, stdout=COMMIT)
+    )
+    runner.run_benchmark = runner.run_revision_ab = SimpleNamespace(remote=_refuse_remote)
+    with pytest.raises(SystemExit, match="measures one device"):
+        if dispatch == "benchmark":
+            runner._dispatch_benchmark("rfdetr", "")
+        else:
+            runner._dispatch_revision_ab("d" * 40, "")
+
+
+def test_benchmark_accepts_an_explicit_single_device(
+    load_runner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A count of one is still one device, so the benchmark runs."""
+    runner = load_runner(MODAL_GPU="L4:1")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        runner.subprocess, "run", lambda command, **kwargs: subprocess.CompletedProcess(command, 0, stdout=COMMIT)
+    )
+    runner.run_benchmark = _remote(
+        {"returncode": 0, "success": True, "pytest_output": "{}\n", "summary": "table\n", "device": "NVIDIA L4"}
+    )
+    runner._dispatch_benchmark("rfdetr", "")
+    table = (tmp_path / "test-outputs" / "benchmark-rfdetr.txt").read_text()
+    assert table.splitlines()[0] == "GPU: NVIDIA L4 (requested L4:1)"
+
+
 def test_benchmark_table_names_the_device_that_ran(
     load_runner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -265,3 +297,17 @@ def test_local_entrypoint_never_exits_zero_for_a_failed_run(
     with pytest.raises(SystemExit) as raised:
         runner.main()
     assert raised.value.code == 1
+
+
+def test_benchmark_output_omits_table_when_stdout_is_blank(
+    load_runner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Remove any old table while retaining the records after a run without table output."""
+    runner = load_runner()
+    monkeypatch.setattr(runner, "BENCHMARK_OUTPUT_DIR", tmp_path)
+    output = tmp_path / "benchmark-wide.txt"
+    output.write_text("stale table", encoding="utf-8")
+    result = {"pytest_output": '{"status": "measured"}\n', "summary": " \n", "device": "L4"}
+    assert runner._save_benchmark_outputs("wide", result, "No table") is None
+    assert not output.exists()
+    assert output.with_suffix(".jsonl").read_text(encoding="utf-8") == result["pytest_output"]

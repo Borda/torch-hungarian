@@ -1,9 +1,11 @@
 """Tests for the README relative-path rewrite run before packaging."""
 
 import importlib.util
+import itertools
 import re
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType
 
@@ -13,6 +15,37 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / ".github" / "scripts" / "readme_absolute_urls.py"
 RAW = "https://raw.githubusercontent.com/org/repo/abc123"
 BLOB = "https://github.com/org/repo/blob/abc123"
+
+
+def _lines(text: str) -> list[str]:
+    return text.splitlines(keepends=True)
+
+
+#: Each container a snippet can sit in: the top level, the body of a list item, and a blockquote.
+CONTAINERS: dict[str, Callable[[str], str]] = {
+    "top-level": lambda text: text,
+    "list-item": lambda text: "- item\n\n" + "".join(f"  {line}" for line in _lines(text)),
+    "blockquote": lambda text: "".join(f"> {line}" for line in _lines(text)),
+}
+#: Snippets that link to a file in the checkout, with the text each becomes.
+LINKS = {
+    "inline-link": ("[x](LICENSE)\n", f"[x]({BLOB}/LICENSE)\n"),
+    "image": ("![x](docs/assets/chart.svg)\n", f"![x]({RAW}/docs/assets/chart.svg)\n"),
+    "angle-bracket-destination": ("[x](<LICENSE>)\n", f"[x](<{BLOB}/LICENSE>)\n"),
+    "destination-after-spaces": ('[x](  LICENSE "title")\n', f'[x](  {BLOB}/LICENSE "title")\n'),
+    "destination-on-next-line": ("[x](\nLICENSE)\n", f"[x](\n{BLOB}/LICENSE)\n"),
+    "html-attribute": ('<img src="docs/assets/chart.svg">\n', f'<img src="{RAW}/docs/assets/chart.svg">\n'),
+    "reference-definition": ("[x]: LICENSE\n", f"[x]: {BLOB}/LICENSE\n"),
+    "definition-destination-on-next-line": ("[x]:\nLICENSE\n", f"[x]:\n{BLOB}/LICENSE\n"),
+}
+#: Snippets whose link-like text Markdown renders as code, as a comment or as plain text; each target is missing.
+NOT_LINKS = {
+    "definition-like-paragraph-line": "Some text\n[x]: missing.svg\n",
+    "fenced-code": "```\n[x](missing.svg)\n```\n",
+    "indented-code": "    [x](missing.svg)\n",
+    "code-span": "`[x](missing.svg)`\n",
+    "html-comment": '<!-- [x](missing.svg) <img src="missing.svg"> -->\n',
+}
 
 
 @pytest.fixture(scope="module")
@@ -166,15 +199,222 @@ class TestAbsolutize:
         assert rewriter.absolutize(text, "org/repo", "abc123", checkout) == (text, [])
 
     @pytest.mark.parametrize(
+        ("container", "construct"),
+        [pytest.param(*cell, id="-".join(cell)) for cell in itertools.product(CONTAINERS, LINKS)],
+    )
+    def test_rewrites_each_link_in_each_container(
+        self, rewriter: ModuleType, checkout: Path, container: str, construct: str
+    ) -> None:
+        """Every modeled link form is rewritten at the top level, in a list item and in a blockquote."""
+        text, expected = (CONTAINERS[container](snippet) for snippet in LINKS[construct])
+        assert rewriter.absolutize(text, "org/repo", "abc123", checkout)[0] == expected
+
+    @pytest.mark.parametrize(
+        ("container", "construct"),
+        [pytest.param(*cell, id="-".join(cell)) for cell in itertools.product(CONTAINERS, NOT_LINKS)],
+    )
+    def test_leaves_code_comments_and_text_in_each_container(
+        self, rewriter: ModuleType, checkout: Path, container: str, construct: str
+    ) -> None:
+        """Code, HTML comments and paragraph text keep their missing targets in every container."""
+        text = CONTAINERS[container](NOT_LINKS[construct])
+        assert rewriter.absolutize(text, "org/repo", "abc123", checkout) == (text, [])
+
+    @pytest.mark.parametrize(
         "text",
         [
+            pytest.param("> quote\n[x]: missing.svg\n", id="lazy-line-continues-the-quoted-paragraph"),
+            pytest.param("> > ```\n> > [x](missing.svg)\n> > ```\n", id="fence-in-nested-blockquote"),
+            pytest.param("> ```\n> > [x](missing.svg)\n> ```\n", id="quote-marker-inside-a-quoted-fence"),
+            pytest.param("```\n> [x](missing.svg)\n```\n", id="quote-marker-inside-a-fence"),
+            pytest.param("[x]:\n\nmissing.svg\n", id="definition-destination-after-a-blank-line"),
+            pytest.param("[x](\n\nmissing.svg)\n", id="inline-destination-after-a-blank-line"),
+            pytest.param("[x](\n- missing.svg)\n", id="inline-destination-on-a-new-list-item"),
+            pytest.param("- item\n[x]: missing.svg\n", id="lazy-line-continues-a-list-item"),
+            pytest.param("| a |\n|---|\n[x]: missing.svg\n", id="line-continues-a-table"),
+        ],
+    )
+    def test_leaves_text_outside_links_alone(self, rewriter: ModuleType, checkout: Path, text: str) -> None:
+        """Lazy quote lines, quoted fences and destinations cut off by a new block are not links."""
+        assert rewriter.absolutize(text, "org/repo", "abc123", checkout) == (text, [])
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            pytest.param(
+                "> ```\n> code\n\n[License](LICENSE)\n",
+                f"> ```\n> code\n\n[License]({BLOB}/LICENSE)\n",
+                id="fence-ends-with-its-blockquote",
+            ),
+            pytest.param(
+                "[a]: LICENSE\n[b]:\n  docs/assets/chart.svg\n",
+                f"[a]: {BLOB}/LICENSE\n[b]:\n  {RAW}/docs/assets/chart.svg\n",
+                id="consecutive-definitions",
+            ),
+            pytest.param(
+                "> [a]: LICENSE\n> [b]:\n> docs/assets/chart.svg\n",
+                f"> [a]: {BLOB}/LICENSE\n> [b]:\n> {RAW}/docs/assets/chart.svg\n",
+                id="consecutive-definitions-in-a-blockquote",
+            ),
+            pytest.param("text\n\n---\n[x]: LICENSE\n", f"text\n\n---\n[x]: {BLOB}/LICENSE\n", id="after-a-rule"),
+            pytest.param(
+                "text\n\n* * *\n[x]: LICENSE\n", f"text\n\n* * *\n[x]: {BLOB}/LICENSE\n", id="after-a-star-rule"
+            ),
+            pytest.param(
+                "Title\n=====\n[x]: LICENSE\n", f"Title\n=====\n[x]: {BLOB}/LICENSE\n", id="after-a-setext-heading"
+            ),
+            pytest.param(
+                "<!-- links -->\n[x]: LICENSE\n", f"<!-- links -->\n[x]: {BLOB}/LICENSE\n", id="after-a-comment-line"
+            ),
+            pytest.param(
+                "[a]: LICENSE\n<!-- c -->\n[b]: LICENSE\n",
+                f"[a]: {BLOB}/LICENSE\n<!-- c -->\n[b]: {BLOB}/LICENSE\n",
+                id="comment-between-definitions",
+            ),
+            pytest.param(
+                '[a]: LICENSE\n"title"\n[b]: docs/assets/chart.svg\n',
+                f'[a]: {BLOB}/LICENSE\n"title"\n[b]: {RAW}/docs/assets/chart.svg\n',
+                id="title-on-its-own-line",
+            ),
+            pytest.param(
+                '[a]: LICENSE "title"\n"more"\n[b]: missing.svg\n',
+                f'[a]: {BLOB}/LICENSE "title"\n"more"\n[b]: missing.svg\n',
+                id="text-after-a-titled-definition-ends-the-definitions",
+            ),
+            pytest.param(
+                "<!--\n```\n-->\n[License](LICENSE)\n",
+                f"<!--\n```\n-->\n[License]({BLOB}/LICENSE)\n",
+                id="fence-marker-inside-a-comment-block",
+            ),
+        ],
+    )
+    def test_rewrites_around_blockquotes_and_definitions(
+        self, rewriter: ModuleType, checkout: Path, text: str, expected: str
+    ) -> None:
+        """A quoted fence ends with its quote, and definitions that follow each other are all rewritten."""
+        assert rewriter.absolutize(text, "org/repo", "abc123", checkout)[0] == expected
+
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            pytest.param(
+                r"Example \<!-- [License](LICENSE) -->",
+                rf"Example \<!-- [License]({BLOB}/LICENSE) -->",
+                id="escaped-comment-opener",
+            ),
+            pytest.param(
+                '[a](LICENSE "<!--") [b](LICENSE "-->")',
+                f'[a]({BLOB}/LICENSE "<!--") [b]({BLOB}/LICENSE "-->")',
+                id="comment-delimiters-in-inline-titles",
+            ),
+            pytest.param(
+                r'[License](LICENSE "Say \"hello\"")',
+                rf'[License]({BLOB}/LICENSE "Say \"hello\"")',
+                id="escaped-quote-in-inline-title",
+            ),
+            pytest.param(
+                '[License](LICENSE "title on\ntwo lines")',
+                f'[License]({BLOB}/LICENSE "title on\ntwo lines")',
+                id="multiline-inline-title",
+            ),
+            pytest.param(
+                '[a]: LICENSE "<!--"\n[b]: LICENSE "-->"\n',
+                f'[a]: {BLOB}/LICENSE "<!--"\n[b]: {BLOB}/LICENSE "-->"\n',
+                id="comment-delimiters-in-reference-titles",
+            ),
+            pytest.param(
+                '[a]: LICENSE\n"<!--"\n[b]: LICENSE\n"-->"\n',
+                f'[a]: {BLOB}/LICENSE\n"<!--"\n[b]: {BLOB}/LICENSE\n"-->"\n',
+                id="comment-delimiters-in-following-title-lines",
+            ),
+            pytest.param(
+                "[x]( <missing.md> unfinished)\n",
+                "[x]( <missing.md> unfinished)\n",
+                id="unquoted-title-is-plain-text",
+            ),
+        ],
+    )
+    def test_respects_comment_delimiters_and_complete_link_syntax(
+        self, rewriter: ModuleType, checkout: Path, text: str, expected: str
+    ) -> None:
+        """Rewrite rendered links and leave malformed link syntax unchanged."""
+        assert rewriter.absolutize(text, "org/repo", "abc123", checkout)[0] == expected
+
+    def test_rejects_symlink_to_target_outside_checkout(self, rewriter: ModuleType, checkout: Path) -> None:
+        """A relative link cannot point through a symlink to an existing external file."""
+        outside = checkout.parent / "outside.svg"
+        outside.write_text("<svg/>", encoding="utf-8")
+        (checkout / "asset.svg").symlink_to(outside)
+        with pytest.raises(FileNotFoundError, match="README links to"):
+            rewriter.absolutize("![Asset](asset.svg)", "org/repo", "abc123", checkout)
+
+    def test_rewrites_destination_with_balanced_parentheses(self, rewriter: ModuleType, checkout: Path) -> None:
+        """A bare destination may hold balanced parentheses, which belong to the path."""
+        (checkout / "docs" / "assets" / "chart(1).svg").write_text("<svg/>")
+        text = "![x](docs/assets/chart(1).svg)\n"
+        expected = f"![x]({RAW}/docs/assets/chart%281%29.svg)\n"
+        assert rewriter.absolutize(text, "org/repo", "abc123", checkout)[0] == expected
+
+    @pytest.mark.parametrize(
+        ("name", "written"),
+        [
+            pytest.param("a)b.md", "a%29b.md", id="closing-parenthesis"),
+            pytest.param("a(b.md", "a%28b.md", id="opening-parenthesis"),
+            pytest.param("a&copy;b.md", "a%26copy%3Bb.md", id="character-reference"),
+        ],
+    )
+    def test_keeps_markdown_syntax_escaped(self, rewriter: ModuleType, checkout: Path, name: str, written: str) -> None:
+        """A character that is syntax around a destination stays escaped in the rewritten URL."""
+        (checkout / "docs" / name).write_text("x")
+        expected = f"[x]({BLOB}/docs/{written})"
+        assert rewriter.absolutize(f"[x](docs/{written})", "org/repo", "abc123", checkout)[0] == expected
+
+    def test_finds_a_percent_encoded_destination(self, rewriter: ModuleType, checkout: Path) -> None:
+        """A destination written with percent escapes names the decoded file and keeps its escapes in the URL."""
+        (checkout / "docs" / "assets" / "a b.svg").write_text("<svg/>")
+        text = "![x](docs/assets/a%20b.svg)\n"
+        assert rewriter.absolutize(text, "org/repo", "abc123", checkout)[0] == f"![x]({RAW}/docs/assets/a%20b.svg)\n"
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            pytest.param("![x](docs/assets/chart%2Esvg)", id="escaped-suffix"),
+            pytest.param("![x](docs/%61ssets/chart.svg)", id="escaped-letter"),
+            pytest.param("![x](docs/../docs/assets/chart.svg)", id="parent-segment-inside-checkout"),
+        ],
+    )
+    def test_rewrites_to_the_file_it_checked(self, rewriter: ModuleType, checkout: Path, text: str) -> None:
+        """The URL names the decoded, normalised file the existence check found, with the route of its suffix."""
+        expected = f"![x]({RAW}/docs/assets/chart.svg)"
+        assert rewriter.absolutize(text, "org/repo", "abc123", checkout)[0] == expected
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            pytest.param("[x](%2Fdev%2Fnull)", id="escaped-absolute-path"),
+            pytest.param("[x](%2E%2E)", id="escaped-parent"),
+            pytest.param("[x](docs/../..)", id="parent-of-checkout"),
+        ],
+    )
+    def test_path_outside_the_checkout_raises(self, rewriter: ModuleType, checkout: Path, text: str) -> None:
+        """A destination that leaves the checkout aborts even though the place it names exists."""
+        with pytest.raises(FileNotFoundError, match="README links to"):
+            rewriter.absolutize(text, "org/repo", "abc123", checkout)
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            pytest.param("![x](docs/assets/gone%20chart.svg)", id="percent-encoded"),
             pytest.param("![x](docs/assets/gone.svg)", id="inline"),
             pytest.param("[x]: docs/assets/gone.svg", id="reference"),
+            pytest.param("[x](<docs/assets/gone.svg>)", id="angle-bracket"),
+            pytest.param("[x]:\n  docs/assets/gone.svg", id="definition-destination-on-next-line"),
+            pytest.param("> ![x](docs/assets/gone.svg)", id="in-blockquote"),
         ],
     )
     def test_missing_target_raises(self, rewriter: ModuleType, checkout: Path, text: str) -> None:
         """A path that does not exist aborts instead of publishing a broken link."""
-        with pytest.raises(FileNotFoundError, match="gone.svg"):
+        with pytest.raises(FileNotFoundError, match="gone"):
             rewriter.absolutize(text, "org/repo", "abc123", checkout)
 
 
@@ -196,7 +436,21 @@ def readme_mirror(rewriter: ModuleType, tmp_path: Path) -> tuple[str, Path]:
     return text, tmp_path
 
 
+def _relative_links(rewriter: ModuleType, markdown: str) -> list[str]:
+    """Find relative link targets outside code with a plain scan that does not use the script's Markdown model."""
+    plain = re.sub(r"^ {0,3}(`{3,}|~{3,}).*?^ {0,3}\1[ \t]*$", "", markdown, flags=re.MULTILINE | re.DOTALL)
+    plain = re.sub(r"(?<!`)(`+)(?!`).+?(?<!`)\1(?!`)", "", plain)
+    pattern = r'(?:src|href)="([^"]+)"|\]\(\s*<?([^)\s>]+)|^ {0,3}\[[^\]^][^\]]*\]:\s*<?([^\s<>]+)'
+    found = [next(t for t in groups if t) for groups in re.findall(pattern, plain, flags=re.MULTILINE)]
+    return [target for target in found if rewriter.is_relative(target)]
+
+
 class TestRepositoryReadme:
+    def test_link_scan_skips_code(self, rewriter: ModuleType) -> None:
+        """The scan used on the real README ignores links shown as code and still reports a rendered one."""
+        markdown = "Write `[a](b.md)` or ``[c](d.md)``.\n\n```md\n[e](f.md)\n```\n\n[g](h.md)\n"
+        assert _relative_links(rewriter, markdown) == ["h.md"]
+
     @pytest.mark.skipif(
         not (REPO_ROOT / ".modal").is_dir(), reason="a stripped copy of the checkout, such as the Modal GPU image"
     )
@@ -209,8 +463,8 @@ class TestRepositoryReadme:
         """Every relative image and link in the real README is rewritten."""
         text, root = readme_mirror
         rewritten, replaced = rewriter.absolutize(text, "Borda/torch-hungarian", "abc123", root)
-        remaining = [t for t in re.findall(r'(?:src|href)="([^"]+)"', rewritten) if rewriter.is_relative(t)]
-        assert remaining == []
+        # A scan independent of the script's Markdown model, so a link the model skips shows up here.
+        assert _relative_links(rewriter, rewritten) == []
         assert replaced
 
     @pytest.mark.parametrize("name", ["linear-assignment", "hungarian-steps", "cpu-vs-triton", "backend-selection"])

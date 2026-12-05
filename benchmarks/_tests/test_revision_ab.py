@@ -3,9 +3,11 @@
 import importlib.util
 import json
 import os
+import re
 import statistics
 import subprocess
 import sys
+from decimal import Decimal
 from pathlib import Path
 from types import ModuleType
 from unittest.mock import patch
@@ -133,6 +135,42 @@ def test_build_passes_keeps_each_preset_and_its_runs_in_order() -> None:
         ),
         pytest.param(" warning with spaces \r\n", 66, " warning with spaces \r\n", None, id="diagnostic"),
         pytest.param("Benchmark cases: 2/12 retrying\n", 66, "Benchmark cases: 2/12 retrying\n", None, id="extra-text"),
+        pytest.param(
+            "Benchmark cases:  17%|█▋        | 2/12 [00:01<00:05,  1.90case/s]\r",
+            66,
+            "A/B pass 4/6 (wide, reference) · Benchmark cases: 56/66\r",
+            2,
+            id="tqdm-redraw",
+        ),
+        pytest.param(
+            "Benchmark cases:   0%|          | 0/12 [00:00<?, ?case/s]\r",
+            66,
+            "A/B pass 4/6 (wide, reference) · Benchmark cases: 54/66\r",
+            0,
+            id="tqdm-start",
+        ),
+        pytest.param(
+            "Benchmark cases: 100%|##########| 12/12 [00:06<00:00,  1.90case/s]  \n",
+            66,
+            "A/B pass 4/6 (wide, reference) · Benchmark cases: 66/66\n",
+            12,
+            id="tqdm-ascii-final-padded",
+        ),
+        pytest.param(
+            "Benchmark cases:  17%|��        | 2/12 [00:01<00:05,  1.90case/s]\r",
+            66,
+            "A/B pass 4/6 (wide, reference) · Benchmark cases: 56/66\r",
+            2,
+            id="tqdm-undecodable-bar",
+        ),
+        pytest.param(
+            "Benchmark cases:  17%|█▋        | 2/12 [00:01<00:05,  1.90case/s] retrying\n",
+            66,
+            "Benchmark cases:  17%|█▋        | 2/12 [00:01<00:05,  1.90case/s] retrying\n",
+            None,
+            id="tqdm-extra-text",
+        ),
+        pytest.param("\r", 66, "\r", None, id="bare-carriage-return"),
     ],
 )
 def test_rewrite_progress_only_changes_exact_case_lines(
@@ -240,11 +278,20 @@ def test_compare_divides_by_the_reference_and_skips_unshared_shapes() -> None:
 
 
 def test_compare_rejects_disagreeing_passes() -> None:
-    """The reference and its repeat must measure the same shapes, and the revisions must share one."""
+    """The reference and its repeat measure one revision, so they must measure the same shapes."""
     with pytest.raises(ValueError, match="different shapes"):
         ab.compare("rfdetr", {(1, 1, 1): 1.0}, {(1, 1, 1): 1.0}, {(1, 1, 2): 1.0})
-    with pytest.raises(ValueError, match="No shape"):
-        ab.compare("rfdetr", {(1, 1, 1): 1.0}, {(1, 1, 2): 1.0}, {(1, 1, 1): 1.0})
+
+
+def test_compare_keeps_disjoint_workloads_as_an_incomplete_comparison() -> None:
+    """Revisions that share no shape still produce a table that lists every shape and has no verdict."""
+    comparison = ab.compare("rfdetr", {(1, 1, 1): 1.0}, {(1, 1, 2): 1.0}, {(1, 1, 1): 1.0})
+    assert (comparison.candidate, comparison.repeat) == ({}, {})
+    assert comparison.skipped == [(1, 1, 1), (1, 1, 2)]
+    assert not ab.is_complete(comparison)
+    report = ab.format_comparison(comparison, 0.90, 1.03)
+    assert "Shapes measured by only one revision: 1 x 1 x 1, 1 x 1 x 2" in report
+    assert report.splitlines()[-1] == "INCOMPLETE: rfdetr lacks full matched shape coverage"
 
 
 def _comparison(preset: str, candidate: float, repeat: float = 1.0) -> object:
@@ -386,6 +433,69 @@ def test_parse_arguments_rejects_invalid_gain_presets(
     error = capsys.readouterr().err
     assert "error: --gain-presets" in error
     assert message in error
+
+
+@pytest.mark.parametrize(
+    ("selection", "suggestion"),
+    [
+        pytest.param(("--presets=wide",), "--gain-presets=wide", id="default-gain-preset-not-run"),
+        pytest.param(("--presets=rfdetr", "--gain-presets=wide"), "--gain-presets=rfdetr", id="no-gain-preset-run"),
+        pytest.param(("--presets=rfdetr", "--gain-presets=rfdetr,wide"), "--gain-presets=rfdetr", id="one-not-run"),
+    ],
+)
+def test_parse_arguments_names_the_gain_presets_to_pass(
+    selection: tuple[str, ...], suggestion: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A gain selection outside the run is a usage error that names a selection the run accepts."""
+    with pytest.raises(SystemExit) as raised:
+        ab.parse_arguments([f"--reference={REFERENCE}", f"--candidate={CANDIDATE}", *selection])
+    assert raised.value.code == 2
+    assert f"pass {suggestion}" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("option", ["--gain-threshold", "--median-guard", "--guard"])
+@pytest.mark.parametrize("value", ["nan", "inf", "-inf", "0", "-1", "fast"])
+def test_parse_arguments_rejects_a_ratio_limit_that_is_not_positive_and_finite(
+    option: str, value: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A NaN, infinite or non-positive limit would decide every verdict the same way, so it is a usage error."""
+    with pytest.raises(SystemExit) as raised:
+        ab.parse_arguments([f"--reference={REFERENCE}", f"--candidate={CANDIDATE}", f"{option}={value}"])
+    assert raised.value.code == 2
+    assert f"argument {option}: expected a positive finite number" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "1.5"])
+def test_parse_arguments_rejects_process_rounds_below_one(value: str, capsys: pytest.CaptureFixture[str]) -> None:
+    """A run without a whole positive number of rounds measures nothing, so it fails before cloning."""
+    with pytest.raises(SystemExit) as raised:
+        ab.parse_arguments([f"--reference={REFERENCE}", f"--candidate={CANDIDATE}", f"--process-rounds={value}"])
+    assert raised.value.code == 2
+    assert "argument --process-rounds: expected a positive integer" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("option", "value", "preset", "ratio", "limits"),
+    [
+        pytest.param("--median-guard", 1.025, "wide", 1.022, "(needs at most 1.025 and 1.10)", id="median-guard"),
+        pytest.param("--guard", 1.105, "wide", 1.0, "(needs at most 1.02 and 1.105)", id="guard"),
+        pytest.param("--gain-threshold", 0.905, "rfdetr", 0.9, "needs at most 0.905 and more than", id="gain"),
+    ],
+)
+def test_verdict_prints_a_custom_limit_at_the_precision_it_was_given(
+    option: str, value: float, preset: str, ratio: float, limits: str
+) -> None:
+    """A limit with more than two decimals prints in full, so a PASS never shows a lower limit than its ratio."""
+    arguments = ab.parse_arguments([f"--reference={REFERENCE}", f"--candidate={CANDIDATE}", f"{option}={value}"])
+    text = ab.verdict(
+        _comparison(preset, ratio),
+        arguments.gain_threshold,
+        arguments.guard,
+        gain_presets=arguments.gain_presets,
+        median_guard=arguments.median_guard,
+    )
+    assert text.startswith("PASS")
+    assert limits in text
 
 
 @pytest.mark.parametrize(
@@ -534,6 +644,31 @@ def test_run_preset_forwards_both_streams_and_drains_stderr_on_failure(
         "child stdout\n",
         " warning \r\nA/B pass 4/6 (wide, reference) · Benchmark cases: 10/18\nlast diagnostic",
     )
+
+
+def test_run_preset_counts_a_historical_tqdm_bar_in_the_session_total(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """A revision that draws a tqdm bar on a pipe still advances the one running count, case by case."""
+    script = tmp_path / "tests" / "benchmark.py"
+    script.parent.mkdir()
+    script.write_text(
+        "from tqdm.auto import tqdm\n"
+        "for _ in tqdm(range(3), desc='Benchmark cases', unit='case', mininterval=0):\n"
+        "    pass\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ab, "_checkout_benchmark", lambda repo, run: os.environ.copy())
+    run = ab.Run("reference", REFERENCE)
+
+    def rewrite_stderr(line: str) -> tuple[str, int | None]:
+        return ab._rewrite_progress(line, 4, 6, "wide", run.label, 9, 18)
+
+    assert ab.run_preset(tmp_path, run, "wide", 3, tmp_path / "out.jsonl", rewrite_stderr) == 3
+    progress = [line for line in capfd.readouterr().err.replace("\r", "\n").splitlines() if line]
+    assert progress
+    assert all(line.startswith("A/B pass 4/6 (wide, reference) · Benchmark cases: ") for line in progress)
+    assert progress[-1].endswith(" 12/18")
 
 
 @pytest.mark.parametrize(
@@ -759,42 +894,74 @@ def _main(tmp_path: Path, presets: str, *extra_args: str) -> int:
     )
 
 
+_RFDETR_SHAPES = sorted(ab.PRESET_SHAPES["rfdetr"])
+
+
 @pytest.mark.parametrize(
-    ("reference_count", "expected_counts"),
+    ("reference_rfdetr", "expected_counts", "rfdetr_verdict", "exit_code"),
     [
-        pytest.param(54, ["54/198", "108/198", "162/198", "174/198", "186/198", "198/198"], id="known"),
-        pytest.param(53, ["53/196", "107/196", "160/196", "172/196", "184/196", "196/196"], id="smaller-workload"),
-        pytest.param(55, ["55/200", "109/200", "164/200", "176/200", "188/200", "200/200"], id="larger-workload"),
+        pytest.param(
+            _RFDETR_SHAPES,
+            ["54/198", "108/198", "162/198", "174/198", "186/198", "198/198"],
+            "PASS: rfdetr median ratio 0.880",
+            0,
+            id="same-workload",
+        ),
+        pytest.param(
+            _RFDETR_SHAPES[:-1],
+            ["51/192", "105/192", "156/192", "168/192", "180/192", "192/192"],
+            "INCOMPLETE: rfdetr",
+            ab.INCOMPLETE_EXIT_CODE,
+            id="smaller-reference-workload",
+        ),
+        pytest.param(
+            [*_RFDETR_SHAPES, (1, 300, 1)],
+            ["57/204", "111/204", "168/204", "180/204", "192/204", "204/204"],
+            "INCOMPLETE: rfdetr",
+            ab.INCOMPLETE_EXIT_CODE,
+            id="larger-reference-workload",
+        ),
     ],
 )
 def test_main_numbers_the_flat_session_and_keeps_verdict_output(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    reference_count: int,
+    reference_rfdetr: list[tuple[int, int, int]],
     expected_counts: list[str],
+    rfdetr_verdict: str,
+    exit_code: int,
 ) -> None:
-    """The second preset continues one global count against a total known before the first pass."""
-    _fake_session(monkeypatch, {preset: dict.fromkeys(ab.PRESET_SHAPES[preset], 0.88) for preset in ab.PRESETS})
-    write_records = ab.run_preset
+    """The second preset continues one global count that ends at the number of measured records."""
     probes = []
-    totals = {"rfdetr": 54, "wide": 12}
+
+    def workload(run: ab.Run, preset: str) -> list[tuple[int, int, int]]:
+        if preset == "rfdetr" and run.revision == REFERENCE:
+            return reference_rfdetr
+        return sorted(ab.PRESET_SHAPES[preset])
 
     def count_cases(repo, run, preset, rounds, *, has_count_option):
         probes.append((run, preset, rounds, has_count_option))
-        return reference_count if preset == "rfdetr" and run.revision == REFERENCE else totals[preset]
+        return len(workload(run, preset)) * rounds
 
     def run_preset(repo, run, preset, rounds, output, rewrite_stderr):
-        count = reference_count if preset == "rfdetr" and run.revision == REFERENCE else totals[preset]
-        line, completed = rewrite_stderr(f"Benchmark cases: {count}/{count}\n")
+        ms = 0.88 if run.revision == CANDIDATE else 1.0
+        rows = [
+            row
+            for shape in workload(run, preset)
+            for row in _rounds_of(repo.resolve(), shape, [ms] * rounds, run.revision)
+        ]
+        _write(output, rows)
+        # The child reports the cases it ran, which are the records it wrote.
+        line, completed = rewrite_stderr(f"Benchmark cases: {len(rows)}/{len(rows)}\n")
         sys.stderr.write(line)
-        write_records(repo, run, preset, rounds, output, rewrite_stderr)
         return completed
 
+    monkeypatch.setattr(ab.subprocess, "run", lambda command, **kwargs: subprocess.CompletedProcess(command, 0, ""))
     monkeypatch.setattr(ab, "check_benchmark_compatibility", lambda repo, run, presets: run.revision == CANDIDATE)
     monkeypatch.setattr(ab, "_count_cases", count_cases)
     monkeypatch.setattr(ab, "run_preset", run_preset)
-    assert _main(tmp_path, "rfdetr,wide") == 0
+    assert _main(tmp_path, "rfdetr,wide") == exit_code
     assert probes == [
         (ab.Run("reference", REFERENCE), "rfdetr", ROUNDS, False),
         (ab.Run("candidate", CANDIDATE), "rfdetr", ROUNDS, True),
@@ -804,14 +971,18 @@ def test_main_numbers_the_flat_session_and_keeps_verdict_output(
 
     stdout, stderr = capsys.readouterr()
     assert stdout == (tmp_path / "benchmark-ab.txt").read_text()
-    assert "PASS: rfdetr median ratio 0.880" in stdout
+    assert rfdetr_verdict in stdout
     assert "PASS: wide median ratio 0.880, worst ratio 0.880" in stdout
     labels = ["reference", "candidate", "reference repeat"]
     names = [(preset, label) for preset in ab.PRESETS for label in labels]
-    assert stderr.splitlines() == [
+    progress = [line for line in stderr.splitlines() if line.startswith("A/B pass ")]
+    assert progress == [
         f"A/B pass {index}/6 ({preset}, {label}) · Benchmark cases: {count}"
         for index, ((preset, label), count) in enumerate(zip(names, expected_counts, strict=True), start=1)
     ]
+    archived = [json.loads(line) for line in (tmp_path / "benchmark-ab.jsonl").read_text().splitlines()]
+    final_done, final_total = progress[-1].rsplit(" ", 1)[1].split("/")
+    assert int(final_done) == int(final_total) == sum(record["status"] == "measured" for record in archived)
 
 
 def test_main_refuses_to_start_when_the_candidate_cannot_report_a_case_count(
@@ -900,6 +1071,65 @@ def test_wide_gain_must_exceed_the_median_absolute_reference_drift() -> None:
 
 
 @pytest.mark.parametrize(
+    ("ratio", "slowest", "repeat", "gain_presets", "expected"),
+    [
+        pytest.param(
+            1.0204,
+            1.0204,
+            1.0,
+            (),
+            "FAIL: wide median ratio 1.0204, worst ratio 1.020 (needs at most 1.02 and 1.10)",
+            id="median-just-over-guard",
+        ),
+        pytest.param(
+            1.0,
+            1.1004,
+            1.0,
+            (),
+            "FAIL: wide median ratio 1.000, worst ratio 1.1004 (needs at most 1.02 and 1.10)",
+            id="worst-just-over-guard",
+        ),
+        pytest.param(
+            0.9004,
+            0.9004,
+            1.0,
+            ("wide",),
+            "FAIL: wide median ratio 0.9004 (gain 10.0%, needs at most 0.90 and more than the drift 0.0%)",
+            id="median-just-over-gain-threshold",
+        ),
+        pytest.param(
+            0.875,
+            0.875,
+            0.87504,
+            ("wide",),
+            "PASS: wide median ratio 0.875 (gain 12.500%, needs at most 0.90 and more than the drift 12.496%)",
+            id="gain-just-over-drift",
+        ),
+    ],
+)
+def test_verdict_prints_enough_decimals_to_agree_with_itself_at_a_boundary(
+    ratio: float, slowest: float, repeat: float, gain_presets: tuple[str, ...], expected: str
+) -> None:
+    """A measured number that three decimals would move across its limit is printed with more."""
+    shapes = sorted(ab.PRESET_SHAPES["wide"])
+    candidate = dict.fromkeys(shapes, ratio)
+    candidate[shapes[-1]] = slowest
+    comparison = ab.Comparison("wide", candidate, dict.fromkeys(shapes, repeat), [])
+    assert ab.verdict(comparison, 0.90, 1.10, gain_presets=gain_presets) == expected
+
+
+def test_verdict_keeps_gain_and_drift_apart_when_they_differ_by_one_step() -> None:
+    """A gain one floating-point step over the drift passes, so the two printed percentages must differ."""
+    shapes = sorted(ab.PRESET_SHAPES["wide"])
+    candidate = dict.fromkeys(shapes, 0.3589999999999979)
+    comparison = ab.Comparison("wide", candidate, dict.fromkeys(shapes, 0.358999999999998), [])
+    text = ab.verdict(comparison, 0.90, 1.10, gain_presets=("wide",))
+    shown = re.search(r"gain ([0-9.]+)%.* drift ([0-9.]+)%", text)
+    assert text.startswith("PASS:") and shown, text
+    assert Decimal(shown[1]) > Decimal(shown[2]), text
+
+
+@pytest.mark.parametrize(
     "extra_args", [pytest.param((), id="wide-guard"), pytest.param(("--gain-presets=wide",), id="wide-gain")]
 )
 def test_main_fails_an_incomplete_comparison_after_writing_every_table(
@@ -913,6 +1143,22 @@ def test_main_fails_an_incomplete_comparison_after_writing_every_table(
     assert code == ab.INCOMPLETE_EXIT_CODE
     summary = (tmp_path / "benchmark-ab.txt").read_text()
     assert "PASS: rfdetr" in summary and "INCOMPLETE: wide" in summary
+    assert "INCOMPLETE: no verdict for wide (candidate)" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "presets", [pytest.param("rfdetr,wide", id="disjoint-last"), pytest.param("wide,rfdetr", id="disjoint-first")]
+)
+def test_main_ends_a_comparison_without_shared_shapes_as_incomplete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], presets: str
+) -> None:
+    """A candidate measuring none of the reference's shapes writes every table and exits with the INCOMPLETE code."""
+    _fake_session(monkeypatch, {"rfdetr": dict.fromkeys(ab.PRESET_SHAPES["rfdetr"], 0.5), "wide": {(7, 300, 7): 0.5}})
+    assert _main(tmp_path, presets) == ab.INCOMPLETE_EXIT_CODE
+    summary = (tmp_path / "benchmark-ab.txt").read_text()
+    assert "PASS: rfdetr" in summary
+    assert "INCOMPLETE: wide lacks full matched shape coverage" in summary
+    assert "Shapes measured by only one revision: 7 x 300 x 7, 208 x 300 x 300" in summary
     assert "INCOMPLETE: no verdict for wide (candidate)" in capsys.readouterr().err
 
 

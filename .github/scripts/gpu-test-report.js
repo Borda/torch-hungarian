@@ -6,20 +6,42 @@
 
 const path = require('node:path');
 
-const { assembleReport, clip, heading, icon, inlineCode, readTextIfPresent } = require('./gpu-benchmark-report.js');
+const {
+  assembleReport,
+  byteSize,
+  clip,
+  heading,
+  icon,
+  inlineCode,
+  missingHeading,
+  readTextIfPresent,
+  MISSING_RESULTS,
+} = require('./gpu-benchmark-report.js');
 const { testedCommitLine } = require('./tested-commit.js');
 
 // GitHub rejects a comment over 65536 characters. The logs share what the headings leave of the
-// budget, and the hard limit is only reached when the headings alone are too long.
+// budget, counted in UTF-8 bytes as in `gpu-benchmark-report.js`, and the hard limit is only reached
+// when the headings alone are too long.
 const COMMENT_BUDGET = 60000;
 const COMMENT_HARD_LIMIT = 65000;
 // A leg's job is named `gpu-tests-run (<devices> GPU)`; the caller prefix in front of it is ignored.
 const LEG_JOB_NAME = /gpu-tests-run \((\d+) GPU\)$/;
-// Pytest's last line: comma-separated counts such as `2 failed, 40 passed, 1 warning` or `no tests ran`,
-// then the session time, `12.34s` or `75.10s (0:01:15)`, between `=` rules unless pytest ran with `-q`.
-// Other lines that mention passed or failed tests, such as assertion messages, are not totals.
+// Pytest's totals: comma-separated counts such as `2 failed, 40 passed, 1 warning` or `no tests ran`,
+// then the session time, `12.34s` or `75.10s (0:01:15)`.
 const COUNT = String.raw`\d+ [a-z]+(?: [a-z]+)*`;
-const PYTEST_SUMMARY = new RegExp(String.raw`^(?:=+ )?((?:no tests ran|${COUNT}(?:, ${COUNT})*) in \d+(?:\.\d+)?s(?: \([^()]*\))?)(?: =+)?$`);
+const TOTALS = String.raw`(?:no tests ran|${COUNT}(?:, ${COUNT})*) in \d+(?:\.\d+)?s(?: \([^()]*\))?`;
+// At default or higher verbosity pytest starts with this header and prints its totals between `=` rules.
+const SESSION_HEADER = /^=+ test session starts =+$/;
+const RULED_TOTALS = new RegExp(String.raw`^=+ (${TOTALS}) =+$`);
+// With `-q` pytest prints no header, and its totals are a bare last line.
+const BARE_TOTALS = new RegExp(String.raw`^(${TOTALS})$`);
+// A passed test in the totals. A non-strict XPASS counts, as it does in the runner's own pass gate.
+const PASSED_COUNT = /(?:^|, )0*[1-9]\d* x?passed(?=,|$)/;
+// The Modal runner writes this line after pytest's output when the run passed no test.
+const NO_TEST_PASSED = /^NO TEST PASSED: /;
+// CPython writes the first when the process dies and the second for an error it could only report while shutting down.
+const FATAL_ERROR = /^Fatal Python error: /;
+const SHUTDOWN_NOTICE = /^Exception ignored /;
 const SUMMARY_CHARS = 300;
 
 /** The artifact directory a leg's log is downloaded into. */
@@ -47,31 +69,64 @@ function readLog(file) {
   return readTextIfPresent(file)?.replace(/\x1b\[[0-9;]*m/g, '') ?? null;
 }
 
-/** The counts and time from pytest's final summary line, without its `=` rules, or '' when the log has none. */
+/**
+ * The counts and time from pytest's final summary line, without its `=` rules, or '' when the log has none.
+ *
+ * pytest prints its totals ruled with `=` on both sides after a session header, and bare in a quiet run,
+ * which prints no header. A log holding a session header is read for ruled totals only, and any other log
+ * for bare totals only. The totals are the last line of that form; without a header that line must also end
+ * the log, or come just before the runner's own note or an interpreter shutdown notice. A fatal interpreter
+ * error anywhere after the totals discards them.
+ *
+ * Known limits, where printed text is shown as the totals: the header counts wherever it appears, so in a
+ * quiet run a test that prints one together with ruled totals, as a `pytester` test does, supplies them;
+ * and a test that prints a line of the form being read and then kills the process without a fatal
+ * interpreter error is not told apart.
+ */
 function summaryLine(output) {
-  let summary = '';
-  for (const line of output.split('\n')) {
-    const match = PYTEST_SUMMARY.exec(line.trim());
-    if (match) summary = match[1];
-  }
-  return clip(summary, SUMMARY_CHARS);
+  const lines = output
+    .split('\n')
+    .map(line => line.trim())
+    .filter(Boolean);
+  if (NO_TEST_PASSED.test(lines.at(-1) ?? '')) lines.pop();
+  const headed = lines.some(line => SESSION_HEADER.test(line));
+  const form = headed ? RULED_TOTALS : BARE_TOTALS;
+  const last = lines.findLastIndex(line => form.test(line));
+  if (last < 0) return '';
+  const after = lines.slice(last + 1);
+  if (after.some(line => FATAL_ERROR.test(line))) return '';
+  if (!headed && after.length && !SHUTDOWN_NOTICE.test(after[0])) return '';
+  return form.exec(lines[last])[1];
 }
 
-/** One leg's heading and summary, and its log text when the leg produced one. */
+/** What a leg's log fails to prove, as a heading label, or null when its totals record a passed test. */
+function missingEvidence(summary) {
+  if (!summary) return 'pytest summary missing';
+  return PASSED_COUNT.test(summary.split(' in ', 1)[0]) ? null : 'no test passed';
+}
+
+/**
+ * One leg's heading and summary, and its log text when the leg produced one.
+ *
+ * `lacksEvidence` marks a leg whose log is missing or blank, or whose totals are missing or record no
+ * passed test; such a leg never reads as passed, even when its job did.
+ */
 function buildSection({ devices, result, outputDir }) {
-  let body = `### ${heading(result, legTitle(devices))}\n\n`;
   const log = readLog(logPath(outputDir, devices));
-  if (log === null) {
+  if (!log?.trim()) {
     return {
-      body: `${body}Pytest log unavailable. See the workflow run for details.\n\n`,
+      body: `### ${missingHeading(result, legTitle(devices), 'pytest log missing')}\n\nPytest log unavailable. See the workflow run for details.\n\n`,
       text: null,
+      lacksEvidence: true,
     };
   }
   const summary = summaryLine(log);
-  body += summary
-    ? `**Summary:** ${inlineCode(summary)}\n\n`
-    : '**Summary:** the log has no pytest summary line; pytest may not have finished, see the log.\n\n';
-  return { body, text: log };
+  const missing = missingEvidence(summary);
+  const top = missing ? missingHeading(result, legTitle(devices), missing) : heading(result, legTitle(devices));
+  const line = summary
+    ? `**Summary:** ${inlineCode(clip(summary, SUMMARY_CHARS))}`
+    : '**Summary:** the log has no pytest summary line; pytest may not have finished, see the log.';
+  return { body: `### ${top}\n\n${line}\n\n`, text: log, lacksEvidence: missing !== null };
 }
 
 /**
@@ -82,18 +137,21 @@ function buildSection({ devices, result, outputDir }) {
  */
 function buildReport({ legs, jobResult, legResults = {}, outputDir, runUrl, commitLine = '' }) {
   const commit = commitLine ? `${commitLine}\n\n` : '';
-  const head = `## ${icon(jobResult)} GPU test results\n\n**Job result:** ${icon(jobResult)} \`${jobResult}\`\n\n${commit}`;
+  const sections = legs.map(devices => buildSection({ devices, result: legResults[devices], outputDir }));
+  // A run whose job passed but left a leg without evidence is not shown as green either.
+  const unproven = jobResult === 'success' && sections.some(section => section.lacksEvidence);
+  const head = `## ${unproven ? MISSING_RESULTS.icon : icon(jobResult)} GPU test results\n\n**Job result:** ${icon(jobResult)} \`${jobResult}\`\n\n${commit}`;
   const link = `[Workflow run](${runUrl})`;
   const body = assembleReport({
     head,
-    sections: legs.map(devices => buildSection({ devices, result: legResults[devices], outputDir })),
+    sections,
     link,
     budget: COMMENT_BUDGET,
     summary: 'Full test output',
     truncatedNote: '... truncated, see the workflow artifact for the full log',
   });
 
-  return body.length <= COMMENT_HARD_LIMIT
+  return byteSize(body) <= COMMENT_HARD_LIMIT
     ? body
     : `${head}The report is too long for a comment; see the workflow artifacts.\n\n${link}`;
 }
@@ -124,7 +182,7 @@ async function report({ github, context, core, env = process.env, outputDir = 't
     runUrl: `${context.payload.repository.html_url}/actions/runs/${context.runId}`,
   });
 
-  // Let a rejected write fail the workflow step so label removal waits for delivery.
+  // Let a rejected write fail the workflow step, so a report that was not delivered shows as a failure.
   await github.rest.issues.createComment({
     owner: context.repo.owner,
     repo: context.repo.repo,

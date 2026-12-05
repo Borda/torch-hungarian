@@ -35,9 +35,10 @@ Environment Variables:
     MODAL_GPU: GPU request passed to Modal, such as ``L4`` (the default),
         ``A100``, or ``L4:2`` for two devices. Compute capability 8.0 or newer
         is required, so ``T4`` (``sm_75``) is rejected by the gate rather than
-        silently skipped. The test lane accepts a comma-separated list of types;
-        a benchmark preset refuses one, because its timings are only comparable
-        on one type, and labels its results with the device it actually ran on.
+        silently skipped. The test lane accepts a comma-separated list of types
+        and a device count; a benchmark preset refuses a list and a count above
+        one, because its timings are only comparable on one type and it measures
+        one device, and labels its results with the device it actually ran on.
     MODAL_GPU_FALLBACKS: Comma-separated types Modal may use instead when the
         test lane asks for ``L4``; defaults to ``A10,L40S`` then and to none
         for any other ``MODAL_GPU``. An empty value turns them off. The
@@ -100,8 +101,9 @@ _DEFAULT_FALLBACKS = "A10,L40S" if _PRIMARY_GPU.split(":")[0].strip().upper() ==
 TEST_GPU = _gpu_request(_PRIMARY_GPU, os.environ.get("MODAL_GPU_FALLBACKS", _DEFAULT_FALLBACKS))
 
 #: GPU request for benchmarks: always one type, so timings from different runs stay comparable. A
-#: ``MODAL_GPU`` list is refused before a benchmark is dispatched; the module still imports with one,
-#: because the test lane accepts it, and the first type keeps this a single-type request regardless.
+#: ``MODAL_GPU`` list or a device count above one is refused before a benchmark is dispatched; the module
+#: still imports with either, because the test lane accepts them, and the first type keeps this a
+#: single-type request regardless.
 BENCHMARK_GPU = _gpu_types(_PRIMARY_GPU)[0]
 
 #: Python version of the container image.
@@ -305,6 +307,10 @@ def _device_label() -> str:
 
 def _no_passed_test_reason(report: Path) -> str | None:
     """Explain why a pytest run that exited cleanly proves nothing, or return ``None`` when a test passed.
+
+    A test counts as passed when its body ran to the end. That includes a non-strict XPASS, a test marked
+    ``xfail`` that passed anyway: pytest gives it the outcome ``passed`` and the JUnit report cannot tell it
+    from any other pass. An XFAIL is recorded as skipped and does not count.
 
     Args:
         report: JUnit XML report pytest wrote for the run.
@@ -573,25 +579,35 @@ def run_revision_ab(reference: str, candidate: str, benchmark_args: str = "") ->
 
 
 def _require_single_benchmark_gpu() -> None:
-    """Refuse a benchmark when ``MODAL_GPU`` names several types, since Modal could run it on any of them."""
+    """Refuse a benchmark unless ``MODAL_GPU`` names one type and at most one device of it.
+
+    Modal could run a list of types on any of them. A benchmark times only the current CUDA device, so a
+    device count above one, as in ``L4:2``, would only add idle GPUs and list them in the saved heading.
+    """
     types = _gpu_types(_PRIMARY_GPU)
     if len(types) > 1:
         sys.exit(
             f"MODAL_GPU={_PRIMARY_GPU!r} names {len(types)} GPU types, but a benchmark needs exactly one because "
             "timings are only comparable on one type; set MODAL_GPU to a single type such as L4"
         )
+    gpu_type, _, count = types[0].partition(":")
+    if count.strip() not in ("", "1"):
+        sys.exit(
+            f"MODAL_GPU={_PRIMARY_GPU!r} requests {count.strip()} devices, but a benchmark measures one device; "
+            f"set MODAL_GPU to the type alone, such as {gpu_type.strip()}"
+        )
 
 
-def _save_benchmark_outputs(name: str, result: RunResult, no_table: str) -> Path:
+def _save_benchmark_outputs(name: str, result: RunResult, no_table: str) -> Path | None:
     """Save a benchmark run's records and table next to the checkout, headed by the device it ran on.
 
     Args:
         name: Preset name in the file names, such as ``rfdetr`` or ``ab``.
         result: What the remote run returned.
-        no_table: Table text to save when the run printed none.
+        no_table: Diagnostic to print when the run produced no table.
 
     Returns:
-        The path of the saved table.
+        The saved table's path, or None when no table was produced.
     """
     output = BENCHMARK_OUTPUT_DIR / f"benchmark-{name}.jsonl"
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -599,7 +615,13 @@ def _save_benchmark_outputs(name: str, result: RunResult, no_table: str) -> Path
     summary = output.with_suffix(".txt")
     label = f"GPU: {result.get('device', 'unknown')} (requested {BENCHMARK_GPU})"
     gate_failure = result.get("gate_failure")
-    table = f"GPU gate failed: {gate_failure}\n" if gate_failure else result.get("summary") or no_table
+    table = result.get("summary") or ""
+    if gate_failure or not table.strip():
+        # This directory can be reused locally. A stale table must not be uploaded with the new records.
+        summary.unlink(missing_ok=True)
+        diagnostic = f"GPU gate failed: {gate_failure}" if gate_failure else no_table.rstrip()
+        print(f"{label}\n{diagnostic}\nSaved records to: {output}")
+        return None
     summary.write_text(f"{label}\n\n{table}")
     print(f"{label}\nSaved records to: {output} and the table to: {summary}")
     return summary
@@ -625,7 +647,7 @@ def _dispatch_revision_ab(reference: str, benchmark_args: str) -> None:
 
     summary = _save_benchmark_outputs(AB_PRESET, result, "The comparison printed no table; see the run log.\n")
     if not result["success"]:
-        if result["returncode"] and not result.get("gate_failure"):
+        if summary is not None and result["returncode"] and not result.get("gate_failure"):
             print(f"The comparison exited with code {result['returncode']}; see the verdict lines in {summary}.")
         sys.exit(result.get("gate_failure") or result["returncode"] or "The comparison produced no records")
     print("The comparison passed its provenance and parity checks; read the verdict lines in the tables.")

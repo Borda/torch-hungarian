@@ -331,8 +331,41 @@ def test_raw_records_get_no_speedup_when_a_lane_lost_a_process_round(failed_lane
     measured_gpu = [r for r in records if r["backend"] == "public_cuda" and r["status"] == "measured"]
     assert measured_gpu
     assert all("speedup_vs_scipy_cpu" not in record for record in measured_gpu)
-    # The round that lost its SciPy partner has nothing to pair with, so only the paired round names the reason.
-    assert any("did not complete every process round" in record.get("speedup_withheld", "") for record in measured_gpu)
+    assert all("did not complete" in record.get("speedup_withheld", "") for record in measured_gpu)
+
+
+@pytest.mark.parametrize(
+    "failed_rounds", [pytest.param((1,), id="one-scipy-round"), pytest.param((0, 1), id="every-scipy-round")]
+)
+def test_raw_records_name_the_scipy_round_a_gpu_round_lacks(failed_rounds: tuple[int, ...]) -> None:
+    """A GPU round whose SciPy round failed records why it has no speedup instead of carrying neither field."""
+    records = _rounds_without_statistics(
+        *(
+            _unmeasured_round("scipy", index, "worker_timeout")
+            if index in failed_rounds
+            else _round_record("scipy", index, 10.0)
+            for index in range(2)
+        ),
+        *(_round_record("public_cuda", index, 2.0) for index in range(2)),
+    )
+
+    benchmark._attach_process_statistics(records, 2)
+    benchmark._attach_cpu_speedups(records)
+
+    gpu = {record["process_round"]: record for record in records if record["backend"] == "public_cuda"}
+    for index in failed_rounds:
+        assert "speedup_vs_scipy_cpu" not in gpu[index]
+        assert gpu[index]["speedup_withheld"] == "the SciPy lane did not complete this process round (worker_timeout)"
+
+
+def test_raw_records_leave_the_speedup_blank_without_a_scipy_lane() -> None:
+    """A run that never asked for SciPy has nothing to compare, so its raw records carry no withheld reason."""
+    records = _rounds_without_statistics(*(_round_record("public_cuda", index, 2.0) for index in range(2)))
+
+    benchmark._attach_process_statistics(records, 2)
+    benchmark._attach_cpu_speedups(records)
+
+    assert all("speedup_withheld" not in record and "speedup_vs_scipy_cpu" not in record for record in records)
 
 
 def test_raw_records_keep_the_speedup_when_every_process_round_completed() -> None:
