@@ -4,6 +4,7 @@
 
 ### Changed
 
+- Make each Triton search step pick the next column with fewer cross-lane reductions, so the GPU solve of large problems is faster.
 - Gate a same-session A/B preset that need not gain on both its median ratio (`--median-guard`, default `1.02`) and its slowest shape (`--guard`, default raised from `1.03` to `1.10`).
 - Show one running case count across the same-session A/B benchmark; the candidate's benchmark must report its workload size with `--count-cases`.
 - Let the same-session A/B benchmark require a gain on either or both workloads with `--gain-presets`, defaulting to `rfdetr`.
