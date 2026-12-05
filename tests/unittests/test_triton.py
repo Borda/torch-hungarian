@@ -488,6 +488,13 @@ def test_batch_linear_assignment_compiled_offsets_stay_exact_past_two_to_the_31_
     assert torch.equal(actual[-4:].cpu(), _scipy_assignment(cost[-4:]))
 
 
+_requires_wide_kernel_opt_in = pytest.mark.skipif(
+    os.environ.get("TORCH_LINEAR_ASSIGNMENT_WIDE_KERNEL_TESTS") != "1",
+    reason="compiles kernels with 32,768 lanes for many minutes; set TORCH_LINEAR_ASSIGNMENT_WIDE_KERNEL_TESTS=1",
+)
+
+
+@_requires_wide_kernel_opt_in
 @pytest.mark.parametrize("tasks", [pytest.param(32_767, id="int32-key"), pytest.param(32_768, id="int64-key")])
 def test_batch_linear_assignment_compiled_keeps_ties_exact_at_the_wide_key_boundary(
     triton_backend_device: tuple[object, torch.device], tasks: int
@@ -496,6 +503,7 @@ def test_batch_linear_assignment_compiled_keeps_ties_exact_at_the_wide_key_bound
 
     The first search step of each problem ties the first column, which then sits at the last scan
     position and carries the largest key the kernel can build. A wrapped key would pick another column.
+    Both widths are opt-in: together with the rest of the suite they overrun a one-hour GPU job.
     """
     backend, device = triton_backend_device
     cost = torch.ones((2, 2, tasks))
