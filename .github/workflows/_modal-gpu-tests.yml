@@ -3,15 +3,16 @@ name: Modal GPU Tests (reusable)
 # Ported from https://github.com/Borda/affordable-GPU-CI
 # The callers live in dispatch_gpu-tests.yml and trigger-gpu-labels.yml. One `gpu-tests-run` leg runs
 # per entry of `nb_devices`: the one-device leg runs the whole suite, and a leg with more devices
-# requests that many GPUs and runs only the tests marked `multi_device`, which skip on one GPU. The
-# `gpu-tests-report` job comments every leg's log on the pull request when the caller was one, and
-# removes the trigger label.
+# requests that many GPUs and runs only the multi-device tests, which skip on one GPU: those marked
+# `multi_device`, or, on a revision from before that marker, the two-GPU isolation tests selected by
+# name. The `gpu-tests-report` job comments every leg's log on the pull request when the caller was
+# one, and removes the trigger label.
 
 on:
   workflow_call:
     inputs:
       ref:
-        description: "Branch or commit SHA to test"
+        description: "Branch or commit SHA to test; its own Modal runner and modal dependency group are used, so it must be 6db5bdd or newer, or the run fails early"
         required: false
         type: string
         default: ""
@@ -143,6 +144,17 @@ jobs:
       with:
         python-version: "3.12"
 
+    # The revision's own runner and Modal client pin are used, so an older revision may lack them: the
+    # runner arrived before the `modal` dependency group, and both exist from commit 6db5bdd on. Fail
+    # here with the reason instead of in the client install.
+    - name: Check the revision supports the test lane
+      run: |
+        fail() { echo "::error::$1"; exit 1; }
+        [ -f .modal/runner.py ] || [ -f .modal/test_runner.py ] \
+          || fail "this revision has neither .modal/runner.py nor .modal/test_runner.py, so the Modal test lane cannot run it; test 6db5bdd or a newer revision"
+        python -c "import sys, tomllib; sys.exit('modal' not in tomllib.load(open('pyproject.toml', 'rb')).get('dependency-groups', {}))" \
+          || fail "this revision's pyproject.toml has no modal dependency group to install the Modal client from; test 6db5bdd or a newer revision"
+
     # Only the Modal client runs here; the test environment is built inside the
     # Modal image from the pinned develop dependency group.
     - name: Set up uv
@@ -228,24 +240,9 @@ jobs:
           const { report } = require('./.github/scripts/gpu-test-report.js');
           await report({ github, context, core });
 
-    # The run job is skipped when the resolver fails, so the shared reporter has no legs to read.
-    - name: Comment that the resolver failed
-      if: always() && needs.gpu-tests-resolve.result != 'success'
-      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
-      env:
-        RESOLVE_RESULT: ${{ needs.gpu-tests-resolve.result }}
-      with:
-        script: |
-          const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
-          await github.rest.issues.createComment({
-            owner: context.repo.owner,
-            repo: context.repo.repo,
-            issue_number: context.payload.pull_request.number,
-            body: `GPU tests did not run: the resolver job ended \`${process.env.RESOLVE_RESULT}\` before any GPU was requested. See the [run log](${runUrl}) for the reason. The \`run-gpu-tests\` label was removed; apply it again to retry.`,
-          });
-
-    # Runs whatever happened above, so a failed resolver or report never leaves the label attached.
+    # Runs whatever happened above, including after a failed resolver or report.
     - name: Remove the trigger label
+      id: remove-label
       if: always()
       uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
       continue-on-error: true
@@ -256,4 +253,34 @@ jobs:
             repo: context.repo.repo,
             issue_number: context.payload.pull_request.number,
             name: 'run-gpu-tests',
+          });
+
+    # The run job is skipped when the resolver fails, so the shared reporter has no legs to read. This
+    # comment follows the label removal, so it states whether the label is gone instead of predicting it.
+    - name: Comment that the resolver failed
+      if: always() && needs.gpu-tests-resolve.result != 'success'
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
+      env:
+        RESOLVE_RESULT: ${{ needs.gpu-tests-resolve.result }}
+        # `outcome` is the removal's own result, before continue-on-error turns a failure into success.
+        LABEL_REMOVAL: ${{ steps.remove-label.outcome }}
+      with:
+        script: |
+          // The outcome markers come from the reporter checkout; the comment still posts without them.
+          let icon = () => '❔';
+          try {
+            ({ icon } = require('./.github/scripts/gpu-benchmark-report.js'));
+          } catch (error) {
+            core.warning(`Could not load the outcome markers: ${error.message}`);
+          }
+          const result = process.env.RESOLVE_RESULT;
+          const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+          const label = process.env.LABEL_REMOVAL === 'success'
+            ? 'The `run-gpu-tests` label was removed; apply it again to retry.'
+            : 'The `run-gpu-tests` label could not be removed; remove it and apply it again to retry.';
+          await github.rest.issues.createComment({
+            owner: context.repo.owner,
+            repo: context.repo.repo,
+            issue_number: context.payload.pull_request.number,
+            body: `## ${icon(result)} GPU test results\n\n**Job result:** ${icon(result)} \`${result}\` in the resolver job, before any GPU was requested, so no test ran. See the [run log](${runUrl}) for the reason.\n\n${label}`,
           });

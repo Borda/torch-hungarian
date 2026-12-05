@@ -7,31 +7,81 @@ Purpose:
     them and the package build swaps each for an absolute URL.
 Scope:
     An image becomes a ``raw.githubusercontent.com`` URL pinned to the commit being built,
-    and any other file a ``github.com/<repo>/blob/<ref>/`` link. Inline links, HTML ``src`` and
-    ``href`` attributes and reference-style link definitions (``[label]: path``) are rewritten.
-    Absolute URLs, protocol-relative URLs, ``mailto:`` links, in-page anchors and footnotes are
-    left alone, and so is everything Markdown renders as code: fenced code blocks, indented code
-    blocks and inline code spans. Every rewritten path must exist in the checkout; a missing one
-    aborts the build instead of publishing a broken link.
+    and any other file a ``github.com/<repo>/blob/<ref>/`` link. Inline links and images, HTML
+    ``src`` and ``href`` attributes and reference-style link definitions (``[label]: path``) are
+    rewritten, at the top level, in list items and in blockquotes. A destination may be written
+    as ``<path>``, and may follow on the next line of the same paragraph. A definition counts only
+    where it opens a paragraph or follows another definition, as in Markdown; a line inside a
+    paragraph that merely looks like one is text. Absolute URLs, protocol-relative URLs,
+    ``mailto:`` links, in-page anchors and footnotes are left alone. So are fenced code blocks,
+    indented code blocks, inline code spans, inside blockquotes too, and HTML comments, where the
+    script's model of Markdown recognises them; see Limits. Every rewritten path, with its percent
+    escapes decoded and its ``.`` and ``..`` segments resolved, must exist in the checkout; a
+    missing one, or one that leaves the checkout, aborts the build instead of publishing a broken
+    link.
+Limits:
+    The script models only part of Markdown, and outside that part it can err both ways. The forms
+    below are known examples, not a complete list.
+
+    A relative link in these forms stays relative with no message: a reference definition on a list
+    item's marker line, or indented four or more columns under an item; a ``src`` or ``href`` value
+    in single quotes or without quotes; a reference definition in a blockquote opened on a list
+    item's marker line or indented four or more columns; a reference definition whose label or title
+    spans lines; a destination holding a backslash escape or parentheses nested more than one level
+    deep; a ``SRC`` or ``HREF`` attribute in capitals, or with spaces around ``=``; a link between
+    backticks that sit in different cells of a table.
+
+    Text in these places renders as text or code but is still read as a link, so a missing target
+    there aborts the build: ``src="..."`` or ``href="..."`` written in prose; a raw HTML block other
+    than a comment, such as ``<pre>``; the rest of a line that opens with an HTML comment; the text
+    after an unclosed ``<!--``; a fence in a blockquote opened on a list item's marker line; a
+    destination on the line after ``](`` followed by a title that never closes; some indented code
+    inside list items; ``](path)`` in prose with no link open before it, or after
+    escaped brackets.
 """
 
 import argparse
 import bisect
-import functools
+import posixpath
 import re
 import sys
+from collections.abc import Iterator
+from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
+from urllib.parse import quote, unquote
 
 IMAGE_SUFFIXES = (".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp")
-_HTML_ATTRIBUTE = re.compile(r'(?P<head>\b(?:src|href)=")(?P<target>[^"]+)(?P<tail>")')
-_MARKDOWN_TARGET = re.compile(r"(?P<head>\]\()(?P<target>[^)\s]+)(?P<tail>[)\s])")
-# `[label]: path`, `[label]: <path>` and either with a title. A `[^note]:` footnote is not a link, and a
-# line with anything but a title after the path is ordinary text rather than a definition.
-_REFERENCE_DEFINITION = re.compile(
-    r"^(?P<head> {0,3}\[(?!\^)(?:[^\]\\\n]|\\.)+\]:[ \t]*<?)(?P<target>[^\s<>]+)"
-    r"(?P<tail>>?(?:[ \t]+(?:\"[^\"\n]*\"|'[^'\n]*'|\([^()\n]*\)))?[ \t]*\r?)$",
-    re.MULTILINE,
+_HTML_ATTRIBUTE = re.compile(r'\b(?:src|href)="(?P<target>[^"]+)"')
+# A link destination: `<path>` with no line break, bracket or backslash inside, or a bare run with no space,
+# control character, angle bracket or backslash, holding parentheses only as balanced pairs one level deep.
+_DESTINATION = r"(?:<(?P<angle>[^<>\n\\]+)>|(?P<bare>(?:[^\s()<>\\]|\([^\s()<>\\]*\))+))"
+# `](` and the destination of an inline link or image. Spaces or tabs and at most one line ending may come
+# before it, the next line repeating any blockquote markers; a space, a line ending or `)` must follow it.
+_INLINE_LINK = re.compile(r"\]\([ \t]*(?:\r?\n(?: {0,3}>[ \t]?)*[ \t]*)?" + _DESTINATION + r"(?=[ \t\r\n)])")
+# `[label]: destination` and an optional title, read from a paragraph's first lines without blockquote markers.
+# The destination may follow on the next line. A `[^note]:` footnote is not a link, and a line with anything
+# but a title after the destination is ordinary text rather than a definition.
+_TITLE = r"(?:\"[^\"\n]*\"|'[^'\n]*'|\([^()\n]*\))"
+_DEFINITION = re.compile(
+    r" {0,3}\[(?!\^)(?:[^\]\\\n]|\\.)+\]:[ \t]*\n?[ \t]*"
+    + _DESTINATION
+    + rf"(?:[ \t]+(?P<title>{_TITLE}))?[ \t]*(?=\n|\Z)"
+)
+# A definition's title may stand alone on the line after its destination.
+_TITLE_LINE = re.compile(rf"[ \t]*{_TITLE}[ \t]*")
+_HTML_COMMENT = re.compile(r"<!--.*?-->", re.DOTALL)
+# An HTML comment block starts on a line that opens with `<!--` and ends on the line holding `-->`.
+_COMMENT_OPEN = re.compile(r" {0,3}<!--")
+# A blockquote marker: up to three spaces, `>` and one optional space or tab.
+_QUOTE_MARKER = re.compile(r" {0,3}>[ \t]?")
+# A rule of three or more `-`, `*` or `_`, and the `=` or `-` underline that makes a paragraph a heading.
+_THEMATIC_BREAK = re.compile(r" {0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$")
+_SETEXT_UNDERLINE = re.compile(r" {0,3}(?:=+|-+)[ \t]*$")
+# A line that opens a new block instead of continuing a paragraph lazily: a fence, a heading, a list item,
+# a rule or an HTML comment.
+_PARAGRAPH_BREAK = re.compile(
+    r" {0,3}(?:`{3,}|~{3,}|#{1,6}(?:[ \t]|$)|(?:[-+*]|\d{1,9}[.)])(?:[ \t]|$)|(?:[-*_][ \t]*){3,}$|<!--)"
 )
 # A fence is three or more backticks or tildes; a backtick fence's info string has no backtick.
 _FENCE_OPEN = re.compile(r"[ \t]*(?P<fence>`{3,}(?=[^`]*$)|~{3,})")
@@ -85,6 +135,16 @@ def is_relative(target: str) -> bool:
     return not (re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", target) or target.startswith(("#", "//", "/")))
 
 
+def _split_target(target: str) -> tuple[str, str]:
+    """Split a relative target into the file path it names, decoded and normalised, and its query or fragment.
+
+    The query and fragment are cut off before decoding, so an escaped ``#`` or ``?`` stays part of the file name.
+    """
+    cut = re.search(r"[?#]", target)
+    head, tail = (target[: cut.start()], target[cut.start() :]) if cut else (target, "")
+    return posixpath.normpath(unquote(head)), tail
+
+
 def absolute_url(target: str, repo: str, ref: str) -> str:
     """Build the absolute URL for a repository-relative target.
 
@@ -102,10 +162,12 @@ def absolute_url(target: str, repo: str, ref: str) -> str:
         >>> absolute_url("LICENSE#L3", "org/repo", "abc123")
         'https://github.com/org/repo/blob/abc123/LICENSE#L3'
     """
-    path = target.removeprefix("./")
-    if path.split("#", 1)[0].split("?", 1)[0].lower().endswith(IMAGE_SUFFIXES):
-        return f"https://raw.githubusercontent.com/{repo}/{ref}/{path}"
-    return f"https://github.com/{repo}/blob/{ref}/{path}"
+    path, tail = _split_target(target)
+    # Encoded again from the decoded path, so the URL names exactly the file whose existence was checked.
+    link = f"{quote(path, safe='/')}{tail}"
+    if path.lower().endswith(IMAGE_SUFFIXES):
+        return f"https://raw.githubusercontent.com/{repo}/{ref}/{link}"
+    return f"https://github.com/{repo}/blob/{ref}/{link}"
 
 
 def _indent_width(line: str) -> int:
@@ -122,29 +184,46 @@ def _indent_width(line: str) -> int:
 
 
 class _CodeBlockScanner:
-    """Tell, line by line, whether a Markdown line belongs to a fenced or an indented code block.
+    """Classify, line by line, the Markdown lines of one container: the document or one blockquote.
 
     It follows CommonMark as far as a README needs. A fence closes only on a line of the same
-    character at least as long as the opening one, and an unclosed fence runs to the end of the
-    text. An indented line is code only after a blank line, a heading or more code, and never in
-    a list, where indentation continues the list item. Inside a list a fence may be indented
-    further, as it is under a list item.
+    character at least as long as the opening one, and an unclosed fence runs to the end of its
+    container. An indented line is code only after a blank line, a heading or more code, and never
+    in a list, where indentation continues the list item. Inside a list a fence may be indented
+    further, as it is under a list item. A heading, a rule, a heading underline and an HTML comment
+    block end a paragraph, so the next line starts a new one.
     """
 
     def __init__(self) -> None:
         self._fence: tuple[str, int] | None = None
+        self._in_comment = False
         self._in_list = False
         #: The column where the innermost open list item's content starts, 0 outside a list.
         self._content_column = 0
         self._previous = _LineKind.BLANK
 
-    def is_code(self, line: str) -> bool:
-        """Consume the next line and tell whether Markdown renders it as code."""
-        content = line.rstrip("\r\n")
+    @property
+    def in_fence(self) -> bool:
+        """Tell whether a fenced code block is open."""
+        return self._fence is not None
+
+    @property
+    def paragraph_open(self) -> bool:
+        """Tell whether the last line was paragraph text, which the next line may continue."""
+        return self._fence is None and self._previous is _LineKind.PARAGRAPH
+
+    def interrupt(self) -> None:
+        """End the open paragraph, as a blockquote that starts inside this container does."""
+        self._previous = _LineKind.BREAK
+
+    def read(self, content: str) -> _LineKind:
+        """Consume the next line, without its line ending, and return its kind; every fence line is code."""
         indent = _indent_width(content)
         if self._fence is not None:
             self._close_fence(content, indent)
-            return True
+            return _LineKind.CODE
+        if self._in_comment or (indent < _CODE_INDENT and _COMMENT_OPEN.match(content)):
+            return self._read_comment(content)
         blank = not content.strip()
         if not blank and self._previous is _LineKind.BLANK and indent < _LIST_CONTENT_INDENT:
             self._in_list = bool(_LIST_ITEM.match(content))
@@ -152,9 +231,9 @@ class _CodeBlockScanner:
         opener = _FENCE_OPEN.match(content)
         if opener and (indent < _CODE_INDENT or self._in_list):
             self._fence = (opener["fence"][0], len(opener["fence"]))
-            return True
+            return _LineKind.CODE
         self._previous = self._classify(content, indent, blank)
-        return self._previous is _LineKind.CODE
+        return self._previous
 
     def _close_fence(self, content: str, indent: int) -> None:
         """End the open fence when the line is a closing fence for it."""
@@ -167,12 +246,24 @@ class _CodeBlockScanner:
             self._fence = None
             self._previous = _LineKind.BREAK
 
+    def _read_comment(self, content: str) -> _LineKind:
+        """Consume a line of an HTML comment block, which ends on the line holding ``-->``."""
+        opening = 0 if self._in_comment else content.index("<!--") + len("<!--")
+        self._in_comment = "-->" not in content[opening:]
+        self._previous = _LineKind.BREAK
+        return _LineKind.BREAK
+
     def _classify(self, content: str, indent: int, blank: bool) -> _LineKind:
         """Classify a line outside any fence, and note when it opens a list."""
         if blank:
             return _LineKind.BLANK
         if self._starts_code(indent):
             return _LineKind.CODE
+        # A rule, or the underline of a heading written as a paragraph over `===` or `---`, ends the paragraph.
+        if _THEMATIC_BREAK.match(content) or (
+            self._previous is _LineKind.PARAGRAPH and _SETEXT_UNDERLINE.match(content)
+        ):
+            return _LineKind.BREAK
         if _LIST_ITEM.match(content):
             self._in_list = True
             self._content_column = self._item_content_column(content)
@@ -201,6 +292,81 @@ class _CodeBlockScanner:
         width = _indent_width(marker["indent"]) + len(marker["marker"])
         # Five or more spaces after the marker start indented code inside the item, so the content column is one.
         return width + (gap if 1 <= gap <= _CODE_INDENT else 1)
+
+
+def _quote_markers(content: str, limit: int | None = None) -> tuple[int, int]:
+    """Count the blockquote markers that open a line, at most ``limit``, and return the count and where they end."""
+    count = offset = 0
+    while limit is None or count < limit:
+        marker = _QUOTE_MARKER.match(content, offset)
+        if marker is None:
+            break
+        count += 1
+        offset = marker.end()
+    return count, offset
+
+
+def _continues_lazily(content: str) -> bool:
+    """Tell whether a line without its quote's markers can still continue the quote's open paragraph."""
+    return bool(content.strip()) and not _PARAGRAPH_BREAK.match(content)
+
+
+@dataclass(frozen=True)
+class _Line:
+    """One Markdown line as the block reader saw it."""
+
+    #: Offset of the line in the text.
+    start: int
+    #: Offset where the line's content starts, after its blockquote markers.
+    content_start: int
+    #: The content, without blockquote markers or line ending.
+    text: str
+    kind: _LineKind
+    #: True for the first line of a paragraph, where a reference definition may start.
+    starts_paragraph: bool
+
+    @property
+    def continues_paragraph(self) -> bool:
+        """Tell whether the line is paragraph text that continues the paragraph above it."""
+        return self.kind is _LineKind.PARAGRAPH and not self.starts_paragraph
+
+
+class _BlockReader:
+    """Read Markdown lines through nested blockquotes, with one code-block scanner per quote depth.
+
+    A line continues the open quotes whose markers it repeats. A line that repeats fewer of them
+    continues the innermost quote only as a lazy paragraph line; otherwise the quotes it leaves end,
+    and so does any fence or code block inside them. New markers open quotes unless the line is
+    inside a fence, where they are code.
+    """
+
+    def __init__(self) -> None:
+        self._levels = [_CodeBlockScanner()]
+
+    def read(self, content: str) -> tuple[_LineKind, int, bool]:
+        """Consume a line without its ending.
+
+        Returns:
+            The line's kind, the offset where its content starts after the quote markers, and whether
+            it starts a paragraph.
+        """
+        depth, offset = _quote_markers(content, len(self._levels) - 1)
+        rest = content[offset:]
+        if depth < len(self._levels) - 1:
+            if self._levels[-1].paragraph_open and _continues_lazily(rest):
+                return self._levels[-1].read(rest), offset, False
+            del self._levels[depth + 1 :]
+        if not self._levels[-1].in_fence:
+            opened, length = _quote_markers(rest)
+            if opened:
+                self._levels[-1].interrupt()
+                self._levels.extend(_CodeBlockScanner() for _ in range(opened))
+                offset += length
+                rest = rest[length:]
+        scanner = self._levels[-1]
+        continued = scanner.paragraph_open and not _LIST_ITEM.match(rest)
+        kind = scanner.read(rest)
+        return kind, offset, kind is _LineKind.PARAGRAPH and not continued
 
 
 def _escaped(text: str, index: int) -> bool:
@@ -241,61 +407,162 @@ def _code_spans(text: str, start: int, end: int) -> list[tuple[int, int]]:
     return spans
 
 
-class _CodeRanges:
-    """The parts of a Markdown text that render as code, as sorted, non-overlapping character ranges."""
+def _html_comments(text: str, start: int, end: int, spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Find the HTML comments in ``text[start:end]``, a stretch with no code block, that open outside a code span."""
+    return [
+        comment.span()
+        for comment in _HTML_COMMENT.finditer(text, start, end)
+        if not any(span_start <= comment.start() < span_end for span_start, span_end in spans)
+    ]
+
+
+def _merged(ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Sort ranges and merge the ones that overlap, so each offset lies in at most one."""
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(ranges):
+        if merged and start < merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _overlaps(ranges: list[tuple[int, int]], start: int, end: int) -> bool:
+    """Tell whether any of the sorted, disjoint ``ranges`` lies within ``[start, end)``."""
+    index = bisect.bisect_right(ranges, (start, float("inf")))
+    if index and ranges[index - 1][1] > start:
+        return True
+    return index < len(ranges) and ranges[index][0] < end
+
+
+class _Layout:
+    """A Markdown text as the block reader saw it: its lines, and the ranges that are code or comments."""
 
     def __init__(self, text: str) -> None:
-        scanner = _CodeBlockScanner()
+        reader = _BlockReader()
+        self.lines: list[_Line] = []
         blocks: list[tuple[int, int]] = []
         spans: list[tuple[int, int]] = []
+        comments: list[tuple[int, int]] = []
         prose_start = 0
-        for line in _LINE.finditer(text):
-            if scanner.is_code(line[0]):
-                spans.extend(_code_spans(text, prose_start, line.start()))
-                blocks.append(line.span())
-                prose_start = line.end()
-        spans.extend(_code_spans(text, prose_start, len(text)))
-        self._blocks = blocks
-        self._all = sorted([*blocks, *spans])
+        for match in _LINE.finditer(text):
+            content = match[0].rstrip("\r\n")
+            kind, offset, starts = reader.read(content)
+            self.lines.append(_Line(match.start(), match.start() + offset, content[offset:], kind, starts))
+            if kind is _LineKind.CODE:
+                self._add_prose(text, (prose_start, match.start()), spans, comments)
+                blocks.append(match.span())
+                prose_start = match.end()
+        self._add_prose(text, (prose_start, len(text)), spans, comments)
+        self._line_starts = [line.start for line in self.lines]
+        self._hidden = _merged([*blocks, *spans, *comments])
+        self._unrendered = _merged([*blocks, *comments])
 
-    def overlaps(self, start: int, end: int, *, spans: bool = True) -> bool:
-        """Tell whether any code lies within ``text[start:end]``.
+    @staticmethod
+    def _add_prose(
+        text: str, stretch: tuple[int, int], spans: list[tuple[int, int]], comments: list[tuple[int, int]]
+    ) -> None:
+        """Collect the code spans and HTML comments of a stretch between code blocks."""
+        found = _code_spans(text, *stretch)
+        spans.extend(found)
+        comments.extend(_html_comments(text, *stretch, found))
+
+    def hides(self, start: int, end: int, *, spans: bool = True) -> bool:
+        """Tell whether code or an HTML comment lies within ``text[start:end]``.
 
         Args:
             start: First character of the stretch.
             end: End of the stretch, exclusive.
-            spans: Count inline code spans as code; False looks only at fenced and indented blocks.
+            spans: Count inline code spans; False looks only at code blocks and comments.
         """
-        ranges = self._all if spans else self._blocks
-        index = bisect.bisect_right(ranges, (start, float("inf")))
-        if index and ranges[index - 1][1] > start:
-            return True
-        return index < len(ranges) and ranges[index][0] < end
+        return _overlaps(self._hidden if spans else self._unrendered, start, end)
+
+    def continues_paragraph(self, offset: int) -> bool:
+        """Tell whether the line holding ``offset`` continues the paragraph above it."""
+        return self.lines[bisect.bisect_right(self._line_starts, offset) - 1].continues_paragraph
 
 
-def _rewrite_target(
-    match: re.Match[str],
-    code: _CodeRanges,
-    repo: str,
-    ref: str,
-    root: Path,
-    replaced: list[tuple[str, str]],
-    definition: bool = False,
-) -> str:
-    """Return the matched link with its target made absolute, or unchanged when it is code or not relative.
+def _destination(match: re.Match[str]) -> tuple[int, int]:
+    """Return the span of the destination a link or definition match holds, without its angle brackets."""
+    return match.span("angle" if match["angle"] is not None else "bare")
 
-    A reference definition is a block of its own, so inline code spans never apply to it: the backticks
-    of its title are literal text. Only a fenced or indented code block makes it code.
+
+def _inline_targets(text: str, layout: _Layout) -> Iterator[tuple[int, int]]:
+    """Yield the destinations of inline links and images outside code and comments.
+
+    A destination on the line after ``](`` counts only when that line continues the same paragraph.
     """
-    target = match["target"]
-    if code.overlaps(match.start(), match.end(), spans=not definition) or not is_relative(target):
-        return match[0]
-    path = target.removeprefix("./").split("#", 1)[0].split("?", 1)[0]
-    if not (root / path).exists():
+    for match in _INLINE_LINK.finditer(text):
+        start, end = _destination(match)
+        if layout.hides(match.start(), end):
+            continue
+        if "\n" in text[match.start() : start] and not layout.continues_paragraph(start):
+            continue
+        yield start, end
+
+
+def _attribute_targets(text: str, layout: _Layout) -> Iterator[tuple[int, int]]:
+    """Yield the values of HTML ``src`` and ``href`` attributes outside code and comments."""
+    for match in _HTML_ATTRIBUTE.finditer(text):
+        if not layout.hides(match.start(), match.end()):
+            yield match.span("target")
+
+
+def _read_definition(lines: list[_Line], index: int) -> tuple[tuple[int, int], int] | None:
+    """Read a reference definition that starts on ``lines[index]``.
+
+    Returns:
+        The destination's span in the text and how many lines the definition takes, a title on a line
+        of its own included, or None when the line does not start a definition.
+    """
+    first = lines[index]
+    following = lines[index + 1] if index + 1 < len(lines) and lines[index + 1].continues_paragraph else None
+    text = first.text if following is None else f"{first.text}\n{following.text}"
+    match = _DEFINITION.match(text)
+    if match is None:
+        return None
+    start, end = _destination(match)
+    if start <= len(first.text):
+        used, shift = 1, first.content_start
+    else:
+        assert following is not None
+        used, shift = 2, following.content_start - len(first.text) - 1
+    after = index + used
+    if match["title"] is None and after < len(lines) and lines[after].continues_paragraph:
+        used += bool(_TITLE_LINE.fullmatch(lines[after].text))
+    return (start + shift, end + shift), used
+
+
+def _definition_targets(layout: _Layout) -> Iterator[tuple[int, int]]:
+    """Yield the destinations of reference definitions outside code blocks and comments.
+
+    A definition starts a paragraph or follows another definition in it; a paragraph line after any
+    other text is text, even when it reads like a definition.
+    """
+    lines = layout.lines
+    index = 0
+    may_define = False
+    while index < len(lines):
+        may_define = lines[index].starts_paragraph or (may_define and lines[index].continues_paragraph)
+        found = _read_definition(lines, index) if may_define else None
+        if found is None:
+            may_define = False
+            index += 1
+            continue
+        target, used = found
+        index += used
+        # A title's backticks are literal text, so only code blocks and comments can hide a definition.
+        if not layout.hides(*target, spans=False):
+            yield target
+
+
+def _absolute_target(target: str, repo: str, ref: str, root: Path) -> str:
+    """Return the absolute URL for a relative target that exists under ``root``."""
+    path, _ = _split_target(target)
+    outside = path == ".." or path.startswith(("../", "/"))
+    if outside or not (root / path).exists():
         raise FileNotFoundError(f"README links to {target!r}, which does not exist under {root}")
-    url = absolute_url(target, repo, ref)
-    replaced.append((target, url))
-    return f"{match['head']}{url}{match['tail']}"
+    return absolute_url(target, repo, ref)
 
 
 def absolutize(text: str, repo: str, ref: str, root: Path) -> tuple[str, list[tuple[str, str]]]:
@@ -326,21 +593,24 @@ def absolutize(text: str, repo: str, ref: str, root: Path) -> tuple[str, list[tu
         []
         >>> absolutize("[license]: LICENSE", "org/repo", "abc", root)[0]
         '[license]: https://github.com/org/repo/blob/abc/LICENSE'
+        >>> absolutize("> ```\\n> [x](missing)\\n> ```\\n", "org/repo", "abc", root)[1]
+        []
     """
+    layout = _Layout(text)
+    targets = sorted({*_inline_targets(text, layout), *_attribute_targets(text, layout), *_definition_targets(layout)})
+    pieces: list[str] = []
     replaced: list[tuple[str, str]] = []
-    for pattern in (_HTML_ATTRIBUTE, _MARKDOWN_TARGET, _REFERENCE_DEFINITION):
-        # Rewriting a target adds no backtick or line, but the offsets shift, so each pass rescans.
-        rewrite = functools.partial(
-            _rewrite_target,
-            code=_CodeRanges(text),
-            repo=repo,
-            ref=ref,
-            root=root,
-            replaced=replaced,
-            definition=pattern is _REFERENCE_DEFINITION,
-        )
-        text = pattern.sub(rewrite, text)
-    return text, replaced
+    position = 0
+    for start, end in targets:
+        target = text[start:end]
+        if start < position or not is_relative(target):
+            continue
+        url = _absolute_target(target, repo, ref, root)
+        pieces += [text[position:start], url]
+        replaced.append((target, url))
+        position = end
+    pieces.append(text[position:])
+    return "".join(pieces), replaced
 
 
 def main() -> int:

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 548" width="900" height="548" role="img" aria-labelledby="t d">
 <title id="t">How a call picks its backend</title>
-<desc id="d">Flowchart: CPU and non-CUDA devices use SciPy on the host; supported CUDA devices use the Triton kernel unless the batch is tiny.</desc>
+<desc id="d">Flowchart: CPU and non-CUDA devices use SciPy on the host; supported CUDA devices use the Triton kernel unless the batch is tiny. A cost with B, W or T equal to 0 returns without a solve.</desc>
 <defs>
 <marker id="head" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M1 1 L9 5 L1 9 z" fill="#9aa0aa"/></marker>
 <style>
@@ -67,4 +67,5 @@
 <text class="key" x="174" y="488">Triton path</text>
 <rect class="decide" x="262" y="478" width="16" height="12" rx="3"/>
 <text class="key" x="286" y="488">check</text>
+<text class="key" x="40" y="516">Empty cost (<tspan font-style="italic">B</tspan>, <tspan font-style="italic">W</tspan> or <tspan font-style="italic">T</tspan> = 0): no solve on any route</text>
 </svg>

@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: "Branch or commit SHA to test"
+        description: "Branch or commit SHA to test; its own Modal runner and modal dependency group are used, so it must be 6db5bdd or newer, or the run fails early"
         required: false
         default: ""
       gpu:

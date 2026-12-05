@@ -5,7 +5,9 @@ Each requested case runs in fresh processes so cold compilation, warm latency,
 and allocation boundaries remain auditable without merging devices. Missing
 GPU evidence, incomplete process rounds, and solver mismatches fail closed;
 ``--allow-incomplete`` is an explicit diagnostic-only escape hatch that never
-waives a solver mismatch.
+waives a solver mismatch. Batches the public call deliberately solves on the
+host (``scipy_host_routed``) are complete evidence of that call, so a run of
+only such batches exits successfully, though they are never GPU evidence.
 """
 
 import argparse
@@ -1143,24 +1145,39 @@ def _raw_speedup_exclusion(gpu: dict[str, Any], cpu: dict[str, Any]) -> str | No
     return _speedup_exclusion(gpu, cpu)
 
 
+def _scipy_rounds(
+    records: list[dict[str, Any]],
+) -> tuple[dict[tuple[Any, ...], dict[str, Any]], dict[tuple[Any, ...], str]]:
+    """Index the SciPy lane's rounds by input and round: measured records, and the status of each other one."""
+    measured: dict[tuple[Any, ...], dict[str, Any]] = {}
+    unmeasured: dict[tuple[Any, ...], str] = {}
+    for record in records:
+        key = _case_key(record)
+        if record.get("backend") != "scipy" or key is None:
+            continue
+        if record.get("status") == "measured":
+            measured[key] = record
+        else:
+            unmeasured[key] = str(record.get("status"))
+    return measured, unmeasured
+
+
 def _attach_cpu_speedups(records: list[dict[str, Any]]) -> None:
     """Attach cold and warm CUDA speedups for measured records sharing a SciPy input.
 
-    A GPU record that ran SciPy, or that solved a different input, gets ``speedup_withheld`` with the
-    reason instead of a speedup.
+    A GPU record that ran SciPy, that solved a different input, or whose SciPy round did not complete
+    gets ``speedup_withheld`` with the reason instead of a speedup. A GPU record whose input and round no
+    SciPy lane attempted gets neither, since there is nothing to compare.
     """
-    cpu_records = {
-        key: record
-        for record in records
-        if record.get("backend") == "scipy"
-        and record.get("status") == "measured"
-        and (key := _case_key(record)) is not None
-    }
+    cpu_records, cpu_failures = _scipy_rounds(records)
     for record in records:
         if record.get("backend") == "scipy" or record.get("status") != "measured":
             continue
-        cpu_record = cpu_records.get(_case_key(record))
+        key = _case_key(record)
+        cpu_record = cpu_records.get(key)
         if cpu_record is None:
+            if key in cpu_failures:
+                record["speedup_withheld"] = f"the SciPy lane did not complete this process round ({cpu_failures[key]})"
             continue
         exclusion = _raw_speedup_exclusion(record, cpu_record)
         if exclusion is not None:

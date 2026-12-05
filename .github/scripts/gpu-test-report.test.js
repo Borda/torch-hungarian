@@ -11,8 +11,9 @@ const { test } = require('node:test');
 const { buildReport, legTitle, parseLegResults, report, summaryLine, COMMENT_HARD_LIMIT } = require('./gpu-test-report.js');
 
 const GITHUB_COMMENT_LIMIT = 65536;
-// Final lines as pytest 9.2 prints them, with `-v` (between `=` rules) and with `-q` (bare).
-const PASSED = '=============================== 1 passed in 0.01s ================================';
+// Final lines as pytest 9.2 prints them: between `=` rules after a session header, or bare with `-q`.
+const HEADER = '============================= test session starts ==============================';
+const PASSED = `${HEADER}\n=============================== 1 passed in 0.01s ================================`;
 const MIXED = '==================== 1 failed, 1 passed, 1 skipped in 0.01s ====================';
 
 /** Write one log per device count into a fresh directory; `null` leaves a leg's log out. */
@@ -59,12 +60,14 @@ const SUMMARY_LINES = [
 ];
 for (const [name, line, expected] of SUMMARY_LINES) {
   test(`summaryLine reads pytest's final line with ${name}`, () => {
-    assert.equal(summaryLine(`collected 3 items\n\ntests/test_x.py::test_a PASSED\n${line}\n`), expected);
+    const header = line.startsWith('=') ? `${HEADER}\n` : '';
+    assert.equal(summaryLine(`${header}collected 3 items\n\ntests/test_x.py::test_a PASSED\n${line}\n`), expected);
   });
 }
 
 test('summaryLine takes the last summary line and ignores diagnostics that mention passed or failed tests', () => {
   const log = [
+    HEADER,
     '=== 3 passed in 1.00s ===',
     'AssertionError: expected 3 passed, got 2 failed',
     MIXED,
@@ -79,8 +82,36 @@ test('summaryLine returns nothing when pytest did not finish', () => {
   assert.equal(summaryLine('collected 3 items\nAssertionError: 2 failed, 1 passed\n'), '');
 });
 
+test('summaryLine ignores a bare totals-like line in a verbose run that did not finish', () => {
+  const log = [HEADER, 'collected 3 items', 'tests/test_x.py::test_a 2 failed in 0.10s', '2 failed in 0.10s', 'Fatal Python error: Segmentation fault', ''].join('\n');
+  assert.equal(summaryLine(log), '');
+});
+
+test('summaryLine ignores a bare totals line in a verbose run even when it is the last line', () => {
+  assert.equal(summaryLine([HEADER, 'collected 3 items', '2 failed in 0.10s', ''].join('\n')), '');
+});
+
+test('summaryLine takes a bare totals line only as the last line of a quiet run', () => {
+  assert.equal(summaryLine('collected 3 items\n2 failed in 0.10s\nKilled\n'), '');
+  assert.equal(summaryLine('.F\n2 failed in 0.10s\n\n'), '2 failed in 0.10s');
+});
+
+test('summaryLine reads a quiet run whose log ends with the runner note that no test passed', () => {
+  const log = 'sss\n3 skipped in 0.01s\n\nNO TEST PASSED: no selected test passed: every one skipped or none ran, so the run proves nothing on this GPU\n';
+  assert.equal(summaryLine(log), '3 skipped in 0.01s');
+});
+
+test('summaryLine keeps the ruled totals line when interpreter shutdown output follows it', () => {
+  const log = [HEADER, 'collected 1 item', PASSED, 'Exception ignored in: <function shutdown>', ''].join('\n');
+  assert.equal(summaryLine(log), '1 passed in 0.01s');
+});
+
+test('summaryLine never takes a line ruled on one side only as the totals', () => {
+  assert.equal(summaryLine([HEADER, '=== 2 failed in 0.10s', 'Killed', ''].join('\n')), '');
+});
+
 test('buildReport gives each leg its own heading, outcome and summary', () => {
-  const dir = logs({ 1: '======= 40 passed, 2 skipped in 12.00s =======\n', 2: '==== 2 failed in 3.00s ====\n' });
+  const dir = logs({ 1: `${HEADER}\n======= 40 passed, 2 skipped in 12.00s =======\n`, 2: `${HEADER}\n==== 2 failed in 3.00s ====\n` });
   const body = build({ jobResult: 'failure', legResults: { 1: 'success', 2: 'failure' }, outputDir: dir });
   assert.match(body, /^## ❌ GPU test results/);
   assert.match(body, /\*\*Job result:\*\* ❌ `failure`/);
@@ -130,9 +161,62 @@ test('buildReport keeps a missing leg result unknown while preserving known outc
 
 test('buildReport describes a missing artifact without attributing a failure', () => {
   const body = build({ legResults: { 1: 'success', 2: 'success' }, outputDir: logs({ 1: `${PASSED}\n`, 2: null }) });
-  assert.match(body, /### ✅ 2 GPUs\n\nPytest log unavailable/);
+  assert.match(body, /^## ⚠️ GPU test results\n\n\*\*Job result:\*\* ✅ `success`/);
+  assert.match(body, /### ⚠️ 2 GPUs — pytest log missing\n\nPytest log unavailable/);
   assert.match(body, /### ✅ 1 GPU[^]*1 passed in 0\.01s/);
 });
+
+// A successful leg whose log proves no finished session never reads as passed.
+for (const [name, log, label] of [
+  ['empty', '', 'pytest log missing'],
+  ['only blank lines', '\n \n', 'pytest log missing'],
+  ['without a totals line', 'collected 3 items\n', 'pytest summary missing'],
+]) {
+  test(`buildReport flags a successful leg whose log is ${name}`, () => {
+    const body = build({ legs: [1], legResults: { 1: 'success' }, outputDir: logs({ 1: log }) });
+    assert.match(body, /^## ⚠️ GPU test results/);
+    assert.ok(body.includes(`### ⚠️ 1 GPU — ${label}\n`), body);
+  });
+}
+
+test('summaryLine ignores printed totals that a fatal interpreter error follows', () => {
+  const log = [HEADER, 'collected 1 item', '==== 2 failed in 0.10s ====', 'Fatal Python error: Segmentation fault', ''].join('\n');
+  assert.equal(summaryLine(log), '');
+});
+
+test('summaryLine keeps a quiet run totals line when an interpreter shutdown notice follows it', () => {
+  const log = ['.', '1 passed in 0.10s', 'Exception ignored in: <function shutdown>', 'Traceback (most recent call last):', ''].join('\n');
+  assert.equal(summaryLine(log), '1 passed in 0.10s');
+});
+
+test('summaryLine reads a quiet run bare totals, not a ruled line a test printed before them', () => {
+  const log = ['.F   [100%]', '--- Captured stdout call ---', '==== 9 passed in 0.10s ====', '1 failed, 1 passed in 0.01s', ''].join('\n');
+  assert.equal(summaryLine(log), '1 failed, 1 passed in 0.01s');
+});
+
+test('summaryLine takes no ruled line from a run without a session header', () => {
+  assert.equal(summaryLine('.\n==== 9 passed in 0.10s ====\nKilled\n'), '');
+});
+
+test('summaryLine ignores quiet totals that a fatal interpreter error follows after a shutdown notice', () => {
+  const log = ['.', '1 passed in 0.10s', 'Exception ignored in: <function shutdown>', 'Fatal Python error: Aborted', ''].join('\n');
+  assert.equal(summaryLine(log), '');
+});
+
+// A successful leg is green only when its totals record a passed test, as the runner's own gate requires.
+for (const [totals, top] of [
+  ['1 skipped, 2 deselected in 0.00s', '⚠️ 1 GPU — no test passed'],
+  ['no tests ran in 0.00s', '⚠️ 1 GPU — no test passed'],
+  ['2 xfailed in 0.00s', '⚠️ 1 GPU — no test passed'],
+  ['1 xpassed in 0.00s', '✅ 1 GPU'],
+  ['3 passed, 1 skipped in 0.00s', '✅ 1 GPU'],
+]) {
+  test(`buildReport heads a successful leg with totals "${totals}" as "${top}"`, () => {
+    const body = build({ legs: [1], legResults: { 1: 'success' }, outputDir: logs({ 1: `${HEADER}\n=== ${totals} ===\n` }) });
+    assert.ok(body.startsWith(`## ${top.split(' ')[0]} GPU test results`), body);
+    assert.ok(body.includes(`### ${top}\n`), body);
+  });
+}
 
 test('buildReport truncates a log that does not fit and says where the full one is', () => {
   const body = build({ outputDir: logs({ 1: 'row\n'.repeat(60000), 2: 'short' }) });
@@ -145,6 +229,14 @@ test('buildReport keeps the comment under the GitHub limit with huge logs on eve
   const files = Object.fromEntries(legs.map(devices => [devices, 'row\n'.repeat(60000)]));
   const body = build({ legs, outputDir: logs(files) });
   assert.ok(body.length < GITHUB_COMMENT_LIMIT, `comment is ${body.length} characters`);
+});
+
+test('buildReport keeps a comment of wide-character logs under the limit in bytes, cut between characters', () => {
+  const legs = [1, 2, 4, 8];
+  const files = Object.fromEntries(legs.map(devices => [devices, '─😀'.repeat(60000)]));
+  const body = build({ legs, outputDir: logs(files) });
+  assert.ok(Buffer.byteLength(body, 'utf8') < GITHUB_COMMENT_LIMIT, `comment is ${Buffer.byteLength(body, 'utf8')} bytes`);
+  assert.equal(Buffer.from(body, 'utf8').toString('utf8'), body);
 });
 
 test('buildReport posts a pointer when the headings alone are too long', () => {
@@ -190,7 +282,7 @@ test('report comments each leg on the pull request', async () => {
     { name: 'gpu-tests-label / gpu-tests-run (2 GPU)', conclusion: 'failure' },
   ];
   const { calls, ...rest } = harness({ jobs });
-  await report({ ...rest, env, outputDir: logs({ 1: `${PASSED}\n`, 2: '== 1 failed in 0.10s ==\n' }) });
+  await report({ ...rest, env, outputDir: logs({ 1: `${PASSED}\n`, 2: `${HEADER}\n== 1 failed in 0.10s ==\n` }) });
   assert.equal(calls.comments.length, 1);
   assert.equal(calls.comments[0].issue_number, 7);
   assert.match(calls.comments[0].body, /### ✅ 1 GPU/);
@@ -207,7 +299,7 @@ test('report keeps individual results unknown when the jobs request fails', asyn
   assert.match(calls.comments[0].body, /### ❔ 2 GPUs — result unavailable/);
 });
 
-test('report rejects when GitHub refuses the comment so the workflow can retain the label', async () => {
+test('report rejects when GitHub refuses the comment so the workflow step fails', async () => {
   const { calls, ...rest } = harness({ jobs: [], postFails: true });
   await assert.rejects(report({ ...rest, env, outputDir: logs({}) }), /rejected/);
   assert.equal(calls.comments.length, 0);

@@ -32,6 +32,7 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Callable
+from decimal import Decimal
 from functools import partial
 from pathlib import Path
 from typing import NamedTuple
@@ -84,6 +85,14 @@ _FOREIGN_ENVIRONMENT = ("TLA_BENCHMARK_SOURCE_PATH", "TLA_BENCHMARK_GIT_REVISION
 
 #: The current layout and the location used by compatible historical revisions.
 _BENCHMARK_SCRIPTS = ("benchmarks/benchmark.py", "tests/benchmark.py")
+
+#: Progress lines a benchmark child writes on a pipe: the current benchmark's count line, and the tqdm bar
+#: that an older revision draws even when its stderr is not a terminal. Only the completed count is read;
+#: the bar's glyphs are not matched, since they can arrive undecodable.
+_PROGRESS_LINES = (
+    re.compile(r"Benchmark cases: (?P<done>[0-9]+)/[0-9]+(?P<ending>\r?\n)?"),
+    re.compile(r"Benchmark cases: +[0-9]+%\|[^|]*\| (?P<done>[0-9]+)/[0-9]+ \[[^\]]*\] *(?P<ending>\r\n|\r|\n)?"),
+)
 
 Shape = tuple[int, int, int]
 _PACKAGE_SOURCE = Path("src/torch_linear_assignment/assignment.py")
@@ -318,15 +327,16 @@ def compare(
 ) -> Comparison:
     """Divide the candidate's and the repeat's medians by the reference's, on the shapes all three share.
 
+    Revisions that share no shape give a comparison without ratios, which :func:`is_complete` rejects, so
+    the run still writes its table and ends INCOMPLETE.
+
     Raises:
-        ValueError: No shape is common to the three passes, or the repeat measured other shapes than the
-            reference, which would mean two passes of the same revision disagree on the preset.
+        ValueError: The repeat measured other shapes than the reference, which would mean two passes of the
+            same revision disagree on the preset.
     """
     if set(reference) != set(repeat):
         raise ValueError(f"The reference and its repeat measured different shapes for {preset}")
     common = sorted(set(reference) & set(candidate))
-    if not common:
-        raise ValueError(f"No shape of preset {preset} is measured by both revisions")
     skipped = sorted(set(reference) ^ set(candidate))
     return Comparison(
         preset,
@@ -347,7 +357,33 @@ def missing_shapes(comparison: Comparison) -> list[Shape]:
 
 def is_complete(comparison: Comparison) -> bool:
     """Return whether the comparison covers exactly its preset's workload, so it can support a verdict."""
-    return not comparison.skipped and not missing_shapes(comparison)
+    return bool(comparison.candidate) and not comparison.skipped and not missing_shapes(comparison)
+
+
+def _format_limit(limit: float) -> str:
+    """Print a verdict limit with two decimals, or in full when two decimals would print another number."""
+    text = f"{limit:.2f}"
+    return text if float(text) == limit else repr(limit)
+
+
+def _format_measured(value: float, limit: float) -> str:
+    """Print a measured ratio with three decimals, or more when three would move it across its limit."""
+    for places in range(3, 18):
+        text = f"{value:.{places}f}"
+        if (float(text) > limit) == (value > limit):
+            return text
+    return repr(value)
+
+
+def _format_gain_and_drift(gain: float, drift: float) -> tuple[str, str]:
+    """Print both as percentages with one decimal, or more until the gain reads above the drift exactly when it is."""
+    # Scaled as decimals: multiplying floats by 100 can round two different ratios to one percentage.
+    percents = Decimal(gain) * 100, Decimal(drift) * 100
+    for places in range(1, 21):
+        shown = f"{percents[0]:.{places}f}", f"{percents[1]:.{places}f}"
+        if (Decimal(shown[0]) > Decimal(shown[1])) == (gain > drift):
+            break
+    return shown
 
 
 def verdict(
@@ -371,15 +407,19 @@ def verdict(
         drift = statistics.median(abs(ratio - 1.0) for ratio in comparison.repeat.values())
         gain = 1.0 - median
         passed = median <= gain_threshold and gain > drift
+        shown_gain, shown_drift = _format_gain_and_drift(gain, drift)
         return (
-            f"{'PASS' if passed else 'FAIL'}: {comparison.preset} median ratio {median:.3f} "
-            f"(gain {gain * 100:.1f}%, needs at most {gain_threshold:.2f} and more than the drift {drift * 100:.1f}%)"
+            f"{'PASS' if passed else 'FAIL'}: {comparison.preset} median ratio "
+            f"{_format_measured(median, gain_threshold)} "
+            f"(gain {shown_gain}%, needs at most {_format_limit(gain_threshold)} "
+            f"and more than the drift {shown_drift}%)"
         )
     worst = max(comparison.candidate.values())
     passed = median <= median_guard and worst <= guard
     return (
-        f"{'PASS' if passed else 'FAIL'}: {comparison.preset} median ratio {median:.3f}, worst ratio {worst:.3f} "
-        f"(needs at most {median_guard:.2f} and {guard:.2f})"
+        f"{'PASS' if passed else 'FAIL'}: {comparison.preset} median ratio {_format_measured(median, median_guard)}, "
+        f"worst ratio {_format_measured(worst, guard)} "
+        f"(needs at most {_format_limit(median_guard)} and {_format_limit(guard)})"
     )
 
 
@@ -397,9 +437,12 @@ def format_comparison(
     for shape in sorted(comparison.candidate):
         label = " x ".join(str(part) for part in shape)
         lines.append(f"{label:<26}{comparison.candidate[shape]:>11.3f}{comparison.repeat[shape]:>9.3f}")
-    candidate, repeat = comparison.candidate.values(), comparison.repeat.values()
-    lines.append(f"{'median':<26}{statistics.median(candidate):>11.3f}{statistics.median(repeat):>9.3f}")
-    lines.append(f"{'worst':<26}{max(candidate):>11.3f}{max(repeat):>9.3f}")
+    if comparison.candidate:
+        candidate, repeat = comparison.candidate.values(), comparison.repeat.values()
+        lines.append(f"{'median':<26}{statistics.median(candidate):>11.3f}{statistics.median(repeat):>9.3f}")
+        lines.append(f"{'worst':<26}{max(candidate):>11.3f}{max(repeat):>9.3f}")
+    else:
+        lines.append("No shape is measured by both revisions")
     if comparison.skipped:
         shapes = ", ".join(" x ".join(map(str, shape)) for shape in comparison.skipped)
         lines.append(f"Shapes measured by only one revision: {shapes}")
@@ -506,15 +549,17 @@ def _rewrite_progress(
     completed_before: int,
     total_cases: int,
 ) -> tuple[str, int | None]:
-    """Number exact case progress lines against the session total and return their child-local completion count."""
-    match = re.fullmatch(r"Benchmark cases: ([0-9]+)/[0-9]+(\r?\n)?", line)
+    """Number exact case progress lines against the session total and return their child-local completion count.
+
+    A tqdm bar keeps its own line ending, so a terminal still redraws it in place.
+    """
+    match = next((found for pattern in _PROGRESS_LINES if (found := pattern.fullmatch(line))), None)
     if match is None:
         return line, None
-    child_done, ending = match.groups()
-    completed = int(child_done)
+    completed = int(match["done"])
     counts = f"{completed_before + completed}/{total_cases}"
     return (
-        f"A/B pass {pass_number}/{pass_total} ({preset}, {label}) · Benchmark cases: {counts}{ending or ''}",
+        f"A/B pass {pass_number}/{pass_total} ({preset}, {label}) · Benchmark cases: {counts}{match['ending'] or ''}",
         completed,
     )
 
@@ -584,6 +629,41 @@ def _archive_pass(combined: Path, output: Path, run: Run, preset: str, error: Ex
             destination.write(json.dumps({"status": "ab_pass_failed", "details": [str(error)], **identity}) + "\n")
 
 
+def _positive_finite_number(text: str) -> float:
+    """Parse a ratio limit as a positive finite number; NaN, an infinity or a value of zero or less is no limit."""
+    try:
+        value = float(text)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(f"expected a positive finite number, got {text!r}") from error
+    if not math.isfinite(value) or value <= 0:
+        raise argparse.ArgumentTypeError(f"expected a positive finite number, got {text!r}")
+    return value
+
+
+def _positive_integer(text: str) -> int:
+    """Parse a number of fresh-process rounds, which must be at least one to measure anything."""
+    try:
+        value = int(text)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(f"expected a positive integer, got {text!r}") from error
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"expected a positive integer, got {text!r}")
+    return value
+
+
+def _gain_presets_error(gain_presets: tuple[str, ...], presets: tuple[str, ...]) -> str | None:
+    """Explain a gain selection outside the run and name a selection the run accepts, or return ``None``."""
+    excluded = sorted(set(gain_presets) - set(presets))
+    if not excluded:
+        return None
+    accepted = [preset for preset in gain_presets if preset in presets] or list(presets)
+    return (
+        f"--gain-presets must be a subset of --presets; not in --presets: {', '.join(excluded)}; "
+        f"pass --gain-presets={','.join(accepted)} or add {', '.join(excluded)} to --presets "
+        f"(--gain-presets defaults to {','.join(DEFAULT_GAIN_PRESETS)})"
+    )
+
+
 def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse the command line."""
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
@@ -599,22 +679,27 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
         default=",".join(PRESETS),
         help=f"comma-separated subset of {','.join(PRESETS)} to compare",
     )
-    parser.add_argument("--process-rounds", type=int, default=3)
+    parser.add_argument("--process-rounds", type=_positive_integer, default=3)
     parser.add_argument(
         "--gain-presets",
         default=",".join(DEFAULT_GAIN_PRESETS),
         help="comma-separated subset of --presets that must show a gain (default: %(default)s)",
     )
-    parser.add_argument("--gain-threshold", type=float, default=0.90, help="largest median ratio that counts as a gain")
+    parser.add_argument(
+        "--gain-threshold",
+        type=_positive_finite_number,
+        default=0.90,
+        help="largest median ratio that counts as a gain",
+    )
     parser.add_argument(
         "--median-guard",
-        type=float,
+        type=_positive_finite_number,
         default=DEFAULT_MEDIAN_GUARD,
         help="largest median ratio any other preset may show (default: %(default)s)",
     )
     parser.add_argument(
         "--guard",
-        type=float,
+        type=_positive_finite_number,
         default=DEFAULT_GUARD,
         help="largest single-shape ratio any other preset may show (default: %(default)s)",
     )
@@ -641,8 +726,8 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error(f"--gain-presets accepts only {', '.join(PRESET_SHAPES)}; unsupported: {', '.join(unsupported)}")
     if len(set(arguments.gain_presets)) != len(arguments.gain_presets):
         parser.error("--gain-presets names a preset more than once")
-    if excluded := sorted(set(arguments.gain_presets) - set(arguments.presets)):
-        parser.error(f"--gain-presets must be a subset of --presets; not in --presets: {', '.join(excluded)}")
+    if error := _gain_presets_error(arguments.gain_presets, arguments.presets):
+        parser.error(error)
     return arguments
 
 
