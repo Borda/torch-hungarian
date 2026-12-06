@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Write the backend name of an unmeasured GPU benchmark record as a code span in the pull request comment and the run summary, so a name such as `_foo_` is not rendered as italics.
+- Fail the same-session A/B benchmark when a pass reports a case count that differs from the count probed before it ran, instead of trusting the progress display.
+
+### Added
+
+- Add a pre-commit hook that fails when the README Colab cell pinning `--expect-package-version` for the Triton implementation differs from `__version__`.
+
 ## v0.3.0 - 2026-12-06
 
 ### Changed

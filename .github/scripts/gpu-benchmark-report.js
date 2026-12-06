@@ -242,7 +242,7 @@ function formatMessage(message, multiline) {
 function describeRecord(record, { messageChars, multiline }) {
   const shape = record.shape ? ` ${record.shape.batch} x ${record.shape.workers} x ${record.shape.tasks}` : '';
   const message = record.detail ? formatMessage(clip(record.detail, messageChars), multiline) : '';
-  return `- ${inlineCode(clip(record.status, messageChars))}${record.backend ? ` ${record.backend}` : ''}${shape}${message}\n`;
+  return `- ${inlineCode(clip(record.status, messageChars))}${record.backend ? ` ${inlineCode(record.backend)}` : ''}${shape}${message}\n`;
 }
 
 /** The line saying how many records a bounded list left out, and where the complete list is. */

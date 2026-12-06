@@ -26,3 +26,12 @@ repos:
         args: ["--number", "--wrap=no"]
         additional_dependencies:
           - mdformat-gfm
+
+  - repo: local
+    hooks:
+      - id: check-readme-version-pin
+        name: Check README Colab version pin
+        language: python
+        entry: python .github/scripts/check_readme_version_pin.py
+        files: '^(README\.md|src/torch_linear_assignment/__init__\.py)$'
+        pass_filenames: false

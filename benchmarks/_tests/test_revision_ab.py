@@ -7,6 +7,7 @@ import re
 import statistics
 import subprocess
 import sys
+from contextlib import nullcontext
 from decimal import Decimal
 from pathlib import Path
 from types import ModuleType
@@ -983,6 +984,41 @@ def test_main_numbers_the_flat_session_and_keeps_verdict_output(
     archived = [json.loads(line) for line in (tmp_path / "benchmark-ab.jsonl").read_text().splitlines()]
     final_done, final_total = progress[-1].rsplit(" ", 1)[1].split("/")
     assert int(final_done) == int(final_total) == sum(record["status"] == "measured" for record in archived)
+
+
+@pytest.mark.parametrize(
+    ("reported", "error", "last_run", "last_status"),
+    [
+        pytest.param(
+            11, "wide (candidate): expected 12 cases, reported 11", "candidate", "ab_pass_failed", id="mismatch"
+        ),
+        pytest.param(12, None, "reference repeat", "measured", id="match"),
+    ],
+)
+def test_main_checks_the_candidate_pass_case_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reported: int, error: str | None, last_run: str, last_status: str
+) -> None:
+    """Reject and archive a reported count mismatch, and finish the comparison when the counts match."""
+    _fake_session(monkeypatch, {"wide": dict.fromkeys(ab.PRESET_SHAPES["wide"], 0.88)})
+    write_records = ab.run_preset
+
+    def run_preset(repo, run, preset, rounds, output, rewrite_stderr):
+        write_records(repo, run, preset, rounds, output, rewrite_stderr)
+        if run.label == "candidate":
+            _, completed = rewrite_stderr(f"Benchmark cases: {reported}/12\n")
+            return completed
+        return None
+
+    monkeypatch.setattr(ab, "run_preset", run_preset)
+    with pytest.raises(ValueError, match=re.escape(error)) if error else nullcontext():
+        assert _main(tmp_path, "wide", "--gain-presets=wide") == 0
+
+    archived = [json.loads(line) for line in (tmp_path / "benchmark-ab.jsonl").read_text().splitlines()]
+    assert archived[-1]["ab_run"] == last_run
+    assert archived[-1]["ab_preset"] == "wide"
+    assert archived[-1]["status"] == last_status
+    assert archived[-1].get("details", []) == ([error] if error else [])
+    assert sum(row["ab_run"] == "candidate" and row["status"] == "measured" for row in archived) == 12
 
 
 def test_main_refuses_to_start_when_the_candidate_cannot_report_a_case_count(

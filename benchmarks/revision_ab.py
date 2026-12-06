@@ -785,6 +785,7 @@ def main(argv: list[str] | None = None) -> int:
         preset_records = []
         for pass_number, (preset, index, run) in enumerate(passes, start=1):
             output = directory / f"ab-{preset}-{index}-{run.revision[:12]}.jsonl"
+            expected_cases = case_counts[preset, run.revision]
             rewrite_stderr = partial(
                 _rewrite_progress,
                 pass_number=pass_number,
@@ -796,12 +797,15 @@ def main(argv: list[str] | None = None) -> int:
             )
             try:
                 completed = run_preset(repo, run, preset, arguments.process_rounds, output, rewrite_stderr)
+                # The probe and the child's progress both count case matrix entries across all rounds.
+                if completed is not None and completed != expected_cases:
+                    raise ValueError(f"{preset} ({run.label}): expected {expected_cases} cases, reported {completed}")
                 records = validated_records(output, run.revision, repo, arguments.process_rounds)
             except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
                 _archive_pass(combined, output, run, preset, error)
                 raise
             _archive_pass(combined, output, run, preset, None)
-            completed_before += completed if completed is not None else case_counts[preset, run.revision]
+            completed_before += expected_cases
             preset_records.append(records)
 
             # Finish each preset's comparisons before the next preset can fail or start measuring.
