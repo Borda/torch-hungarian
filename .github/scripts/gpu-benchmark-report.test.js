@@ -100,7 +100,7 @@ test('describeLimitations lists only records that were not measured, with diagno
   ]);
   assert.match(text, /^\*\*Limitations \(not measured\):\*\*/);
   assert.match(text, /- `gpu_ineligible`: `T4 has compute capability 7\.5; skipped`\n/);
-  assert.match(text, /- `worker_failed` triton 1 x 2 x 3: `boom`\n/);
+  assert.match(text, /- `worker_failed` `triton` 1 x 2 x 3: `boom`\n/);
   assert.doesNotMatch(text, /`measured`/);
 });
 
@@ -111,7 +111,7 @@ test('describeLimitations lists every record in full by default, keeping a multi
   assert.equal(text.match(/^- `worker_failed`/gm).length, 25);
   assert.ok(text.includes('x'.repeat(4000)));
   assert.doesNotMatch(text, /omitted|not listed/);
-  assert.ok(text.includes('- `worker_failed` triton 1 x 2 x 3:\n  ````\n  Traceback (most recent call last):\n    File "<module>"\n  ```\n  RuntimeError: **boom**\n  ````\n'));
+  assert.ok(text.includes('- `worker_failed` `triton` 1 x 2 x 3:\n  ````\n  Traceback (most recent call last):\n    File "<module>"\n  ```\n  RuntimeError: **boom**\n  ````\n'));
 });
 
 test('describeLimitations keeps the lines of a diagnostic with CRLF or CR endings in its code block', () => {
@@ -210,7 +210,7 @@ test('buildReport still reports the JSONL records of a preset whose table is mis
   assert.match(body, /### ⚠️ Preset `wide` — results table missing\n\nThe job succeeded, but no results table was found beside its JSONL records\.\n/);
   assert.doesNotMatch(body, /download may have failed/);
   assert.match(body, /The JSONL records are available: 2 measured, 1 not measured\./);
-  assert.match(body, /- `worker_failed` triton 1 x 2 x 3: `boom`/);
+  assert.match(body, /- `worker_failed` `triton` 1 x 2 x 3: `boom`/);
 });
 
 test('buildReport reports the JSONL records of a failed preset without claiming nothing was produced', () => {
@@ -365,7 +365,7 @@ for (const table of ['table', null]) {
   });
 }
 
-test('buildReport keeps record fields from adding Markdown or HTML to the report', () => {
+test('buildReport drops invalid backend names and shapes and keeps only string diagnostics', () => {
   const records = [
     { status: 'worker_failed', backend: '**b**\n# heading', shape: { batch: '<b>', workers: 2, tasks: 3 }, detail: { text: 'x' } },
     { status: 'worker_failed', backend: 'public_cuda/triton', shape: { batch: 1.5, workers: 2, tasks: 3 }, details: ['one', 7, 'two'] },
@@ -374,8 +374,17 @@ test('buildReport keeps record fields from adding Markdown or HTML to the report
   const { body, comment } = build({ presets: ['wide'], presetResults: { wide: 'failure' }, outputDir: dir });
   for (const text of [body, comment]) {
     assert.ok(text.includes('- `worker_failed`\n'), text);
-    assert.ok(text.includes('- `worker_failed` public_cuda/triton: `one; two`\n'), text);
+    assert.ok(text.includes('- `worker_failed` `public_cuda/triton`: `one; two`\n'), text);
     assert.doesNotMatch(text, /\*\*b\*\*|# heading|<b>|\[object Object\]|1\.5 x/);
+  }
+});
+
+test('buildReport renders a backend with underscores only in a code span', () => {
+  const records = [{ status: 'worker_failed', backend: '_foo_' }];
+  const dir = outputs({ 'benchmark-wide.txt': 'table', 'benchmark-wide.jsonl': jsonl(records) });
+  const { body, comment } = build({ presets: ['wide'], presetResults: { wide: 'failure' }, outputDir: dir });
+  for (const text of [body, comment]) {
+    assert.deepEqual(text.split('\n').filter(line => line.includes('_foo_')), ['- `worker_failed` `_foo_`']);
   }
 });
 
@@ -403,7 +412,7 @@ test('buildReport keeps the limitations in a run summary whose table holds a lon
   const dir = outputs({ 'benchmark-wide.txt': `${'`'.repeat(60000)}\n${'x'.repeat(900000)}`, 'benchmark-wide.jsonl': jsonl([failure('boom')]) });
   const { body } = build({ presets: ['wide'], presetResults: { wide: 'failure' }, outputDir: dir });
   assert.ok(Buffer.byteLength(body, 'utf8') <= SUMMARY_HARD_LIMIT_BYTES, `summary is ${Buffer.byteLength(body, 'utf8')} bytes`);
-  assert.match(body, /- `worker_failed` triton 1 x 2 x 3: `boom`/);
+  assert.match(body, /- `worker_failed` `triton` 1 x 2 x 3: `boom`/);
 });
 
 test('buildReport keeps the start of a table that a long backtick run follows', () => {
@@ -441,7 +450,7 @@ test('buildReport keeps every record in the summary but clips diagnostics when t
   const { body } = build({ presets: ['wide'], outputDir: dir });
   assert.ok(Buffer.byteLength(body, 'utf8') <= SUMMARY_HARD_LIMIT_BYTES, `summary is ${Buffer.byteLength(body, 'utf8')} bytes`);
   assert.equal(body.match(/^- `worker_failed`/gm).length, 300);
-  assert.match(body, /- `worker_failed` triton 1 x 2 x 3: `299 x+\.\.\.`\n/);
+  assert.match(body, /- `worker_failed` `triton` 1 x 2 x 3: `299 x+\.\.\.`\n/);
 });
 
 test('buildReport truncates a table only in the comment, which says where the full one is', () => {
@@ -463,7 +472,7 @@ test('buildReport keeps captured diagnostics from adding Markdown to the comment
   const detail = '**bold**\n<details>\n- item\n`tick`';
   const dir = outputs({ 'benchmark-wide.txt': 'table', 'benchmark-wide.jsonl': jsonl([failure(detail)]) });
   const { comment } = build({ presets: ['wide'], outputDir: dir });
-  assert.ok(comment.includes('- `worker_failed` triton 1 x 2 x 3: `` **bold** <details> - item `tick` ``\n'));
+  assert.ok(comment.includes('- `worker_failed` `triton` 1 x 2 x 3: `` **bold** <details> - item `tick` ``\n'));
 });
 
 test('buildReport keeps the comment under the GitHub limit with many long failures and big tables', () => {
