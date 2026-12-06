@@ -100,11 +100,9 @@ _DEFAULT_FALLBACKS = "A10,L40S" if _PRIMARY_GPU.split(":")[0].strip().upper() ==
 #: GPU request for the tests: ``MODAL_GPU`` (default ``L4``) first, then its fallbacks.
 TEST_GPU = _gpu_request(_PRIMARY_GPU, os.environ.get("MODAL_GPU_FALLBACKS", _DEFAULT_FALLBACKS))
 
-#: GPU request for benchmarks: always one type, so timings from different runs stay comparable. A
-#: ``MODAL_GPU`` list or a device count above one is refused before a benchmark is dispatched; the module
-#: still imports with either, because the test lane accepts them, and the first type keeps this a
-#: single-type request regardless.
-BENCHMARK_GPU = _gpu_types(_PRIMARY_GPU)[0]
+#: Benchmarks request one device of the first type, even when invoked directly. The local entrypoint
+#: refuses lists and counts above one because benchmarks measure one device and timings depend on its type.
+BENCHMARK_GPU = _gpu_types(_PRIMARY_GPU)[0].partition(":")[0].strip()
 
 #: Python version of the container image.
 PYTHON_VERSION = os.environ.get("MODAL_PYTHON_VERSION", "3.12")
@@ -121,7 +119,10 @@ REMOTE_PROJECT_DIR = "/root/project"
 #: Captured pytest log, relative to the project directory on both sides.
 OUTPUT_LOG_PATH = Path("test-outputs") / "pytest-output.log"
 
-#: JUnit XML report pytest writes in the container, read to count the tests that passed.
+#: JUnit-derived totals written alongside the local log for the workflow comment.
+TOTALS_PATH = OUTPUT_LOG_PATH.with_name("pytest-totals.txt")
+
+#: JUnit XML report pytest writes in the container, read for the totals and pass gate.
 JUNIT_REPORT_PATH = Path("test-outputs") / "pytest-junit.xml"
 
 #: Return code of a test run that pytest ended cleanly but where no test passed. It is pytest's own code
@@ -225,6 +226,7 @@ class RunResult(TypedDict, total=False):
     gate_failure: str
     failure: str
     pytest_output: str
+    totals: str
     summary: str
     device: str
 
@@ -305,33 +307,41 @@ def _device_label() -> str:
     return ", ".join(name if count == 1 else f"{count} x {name}" for name, count in names.items())
 
 
-def _no_passed_test_reason(report: Path) -> str | None:
-    """Explain why a pytest run that exited cleanly proves nothing, or return ``None`` when a test passed.
+def _junit_report_summary(report: Path) -> tuple[str | None, str | None]:
+    """Read pytest's totals and the reason no pass was proven, if any.
 
-    A test counts as passed when its body ran to the end. That includes a non-strict XPASS, a test marked
-    ``xfail`` that passed anyway: pytest gives it the outcome ``passed`` and the JUnit report cannot tell it
-    from any other pass. An XFAIL is recorded as skipped and does not count.
+    The project's strict ``xfail`` setting makes an unexpected pass fail the pytest run. An XFAIL is
+    recorded as skipped in the JUnit report and does not count as a pass.
 
     Args:
         report: JUnit XML report pytest wrote for the run.
 
     Returns:
-        A human-readable reason when the report is missing or unreadable, or counts no passed test.
+        The formatted totals if the report is readable, and a reason if it proves no pass.
     """
     try:
         suites = list(ElementTree.parse(report).getroot().iter("testsuite"))
-        passed = sum(
-            int(suite.get("tests", "0"))
-            - int(suite.get("failures", "0"))
-            - int(suite.get("errors", "0"))
-            - int(suite.get("skipped", "0"))
-            for suite in suites
-        )
+        tests = sum(int(suite.get("tests", "0")) for suite in suites)
+        failed = sum(int(suite.get("failures", "0")) for suite in suites)
+        errors = sum(int(suite.get("errors", "0")) for suite in suites)
+        skipped = sum(int(suite.get("skipped", "0")) for suite in suites)
+        duration = sum(float(suite.get("time", "0")) for suite in suites)
     except (OSError, ElementTree.ParseError, ValueError) as error:
-        return f"pytest left no readable JUnit report at {report}, so no passed test is proven: {error}"
-    if not suites or passed <= 0:
-        return "no selected test passed: every one skipped or none ran, so the run proves nothing on this GPU"
-    return None
+        return None, f"pytest left no readable JUnit report at {report}, so no passed test is proven: {error}"
+
+    passed = tests - failed - errors - skipped
+    # Match pytest's terminal order for the outcomes recorded in JUnit.
+    outcomes = (
+        (failed, "failed"),
+        (passed, "passed"),
+        (skipped, "skipped"),
+        (errors, "error" if errors == 1 else "errors"),
+    )
+    counts = ", ".join(f"{count} {label}" for count, label in outcomes if count > 0) or "no tests ran"
+    totals = f"{counts} in {duration:.2f}s"
+    if passed <= 0:
+        return totals, "no selected test passed: every one skipped or none ran, so the run proves nothing on this GPU"
+    return totals, None
 
 
 def _run_pytest(test_path: str, pytest_args: str) -> tuple[int, str]:
@@ -387,8 +397,9 @@ def run_tests(test_path: str = "tests/", pytest_args: str = "-v", min_devices: i
 
     Returns:
         The exit code, the success flag, the captured output, the devices the run
-        used, the gate failure reason when the host was rejected, and the failure
-        reason when pytest exited cleanly but no test passed, which also sets
+        used, the totals when pytest left a readable JUnit report, the gate failure
+        reason when the host was rejected, and the failure reason when pytest exited
+        cleanly but no test passed, which also sets
         :data:`NO_TEST_PASSED_RETURNCODE`.
 
     Examples:
@@ -405,13 +416,16 @@ def run_tests(test_path: str = "tests/", pytest_args: str = "-v", min_devices: i
         return {"returncode": 1, "success": False, "gate_failure": gate_failure, "pytest_output": "", "device": device}
 
     returncode, output = _run_pytest(test_path, pytest_args)
+    totals, failure = _junit_report_summary(Path(REMOTE_PROJECT_DIR) / JUNIT_REPORT_PATH)
     result: RunResult = {
         "returncode": returncode,
         "success": returncode == 0,
         "pytest_output": output,
         "device": device,
     }
-    if returncode == 0 and (failure := _no_passed_test_reason(Path(REMOTE_PROJECT_DIR) / JUNIT_REPORT_PATH)):
+    if totals is not None:
+        result["totals"] = totals
+    if returncode == 0 and failure:
         print(f"{_SEPARATOR}\nNO TEST PASSED: {failure}\n{_SEPARATOR}")
         result.update(returncode=NO_TEST_PASSED_RETURNCODE, success=False, failure=failure)
     print(f"{_SEPARATOR}\nEXIT CODE: {result['returncode']}\n{_SEPARATOR}")
@@ -686,7 +700,7 @@ def main(
     benchmark_args: str = "",
     ab_reference: str = "",
 ) -> None:
-    """Dispatch the GPU run and mirror its log next to the local checkout.
+    """Dispatch the GPU run and save its log and available totals locally.
 
     Args:
         test_path: Path handed to pytest.
@@ -714,6 +728,8 @@ def main(
         f"Test path: {test_path} | pytest args: {pytest_args}\n{_SEPARATOR}"
     )
 
+    # The upload runs after failures too, including a dispatch that never returns a result.
+    TOTALS_PATH.unlink(missing_ok=True)
     result = run_tests.remote(test_path=test_path, pytest_args=pytest_args, min_devices=min_devices)
 
     OUTPUT_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -721,6 +737,8 @@ def main(
     if result.get("failure"):
         log_text += f"\nNO TEST PASSED: {result['failure']}\n"
     OUTPUT_LOG_PATH.write_text(log_text)
+    if "totals" in result:
+        TOTALS_PATH.write_text(f"{result['totals']}\n", encoding="utf-8")
     print(f"Saved pytest output to: {OUTPUT_LOG_PATH}\nGPU used: {result.get('device', 'unknown')}")
 
     if not result["success"]:

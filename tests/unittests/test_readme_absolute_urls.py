@@ -122,8 +122,8 @@ class TestAbsolutize:
                 id="span-across-heading",
             ),
             pytest.param(
-                "| a ` |\n| [License](LICENSE) ` |\n",
-                f"| a ` |\n| [License]({BLOB}/LICENSE) ` |\n",
+                "| a ` |\n| --- |\n| [License](LICENSE) ` |\n",
+                f"| a ` |\n| --- |\n| [License]({BLOB}/LICENSE) ` |\n",
                 id="span-across-table-rows",
             ),
             pytest.param(
@@ -340,6 +340,122 @@ class TestAbsolutize:
         """Rewrite rendered links and leave malformed link syntax unchanged."""
         assert rewriter.absolutize(text, "org/repo", "abc123", checkout)[0] == expected
 
+    @pytest.mark.parametrize(
+        ("text", "expected"),
+        [
+            pytest.param("- [x]: LICENSE\n", f"- [x]: {BLOB}/LICENSE\n", id="definition-on-list-marker"),
+            pytest.param(
+                "1.  item\n\n    [x]: LICENSE\n",
+                f"1.  item\n\n    [x]: {BLOB}/LICENSE\n",
+                id="definition-indented-in-list",
+            ),
+            pytest.param("- > [x]: LICENSE\n", f"- > [x]: {BLOB}/LICENSE\n", id="definition-in-quote-on-list-marker"),
+            pytest.param(
+                "1.  item\n\n    > [x]: LICENSE\n",
+                f"1.  item\n\n    > [x]: {BLOB}/LICENSE\n",
+                id="definition-in-quote-indented-in-list",
+            ),
+            pytest.param("[two\nlines]: LICENSE\n", f"[two\nlines]: {BLOB}/LICENSE\n", id="multiline-reference-label"),
+            pytest.param(
+                '[x]: LICENSE "two\nlines"\n', f'[x]: {BLOB}/LICENSE "two\nlines"\n', id="multiline-reference-title"
+            ),
+            pytest.param("<a href='LICENSE'>x</a>", f"<a href='{BLOB}/LICENSE'>x</a>", id="single-quoted-attribute"),
+            pytest.param("<a href=LICENSE>x</a>", f"<a href={BLOB}/LICENSE>x</a>", id="unquoted-attribute"),
+            pytest.param('<a HREF="LICENSE">x</a>', f'<a HREF="{BLOB}/LICENSE">x</a>', id="uppercase-attribute"),
+            pytest.param('<a href = "LICENSE">x</a>', f'<a href = "{BLOB}/LICENSE">x</a>', id="spaced-attribute"),
+            pytest.param(
+                "| ` | [x](LICENSE) | ` |\n|---|---|---|\n",
+                f"| ` | [x]({BLOB}/LICENSE) | ` |\n|---|---|---|\n",
+                id="backticks-in-different-table-cells",
+            ),
+            pytest.param(
+                "| [a\\|b](LICENSE) |\n|---|\n",
+                f"| [a\\|b]({BLOB}/LICENSE) |\n|---|\n",
+                id="table-cell-with-escaped-pipe",
+            ),
+            pytest.param(
+                "[x](LICENSE) and `[x](LICENSE)` and [x](LICENSE)",
+                f"[x]({BLOB}/LICENSE) and `[x](LICENSE)` and [x]({BLOB}/LICENSE)",
+                id="repeated-destinations-around-code",
+            ),
+            pytest.param(
+                "[![x](docs/assets/chart.svg)](LICENSE)",
+                f"[![x]({RAW}/docs/assets/chart.svg)]({BLOB}/LICENSE)",
+                id="image-inside-link-label",
+            ),
+            pytest.param(
+                '<a title=\'href="LICENSE"\' href="LICENSE">x</a>',
+                f'<a title=\'href="LICENSE"\' href="{BLOB}/LICENSE">x</a>',
+                id="only-rewrite-real-attributes",
+            ),
+            pytest.param(
+                "![caption [x](missing.svg)](docs/assets/chart.svg)",
+                f"![caption [x](missing.svg)]({RAW}/docs/assets/chart.svg)",
+                id="link-in-image-alt-text",
+            ),
+            pytest.param(
+                "[x][ref]\n\n[ref]: LICENSE\n[REF]: LICENSE\n",
+                f"[x][ref]\n\n[ref]: {BLOB}/LICENSE\n[REF]: {BLOB}/LICENSE\n",
+                id="reference-uses-stay-intact",
+            ),
+            pytest.param(
+                '[x](LICENSE?x=&#41; "&amp;")',
+                f'[x]({BLOB}/LICENSE?x=%29 "&amp;")',
+                id="decoded-query-keeps-link-delimiters",
+            ),
+        ],
+    )
+    def test_parser_recognizes_links(self, rewriter: ModuleType, checkout: Path, text: str, expected: str) -> None:
+        """Only destinations accepted by the Markdown and HTML parsers are replaced."""
+        assert rewriter.absolutize(text, "org/repo", "abc123", checkout)[0] == expected
+
+    @pytest.mark.parametrize(
+        ("text", "filename", "expected"),
+        [
+            pytest.param("[x](&#69;.md)", "E.md", f"[x]({BLOB}/E.md)", id="inline-html-entity"),
+            pytest.param("[x]: &#69;.md", "E.md", f"[x]: {BLOB}/E.md", id="reference-html-entity"),
+            pytest.param(
+                '<a href="&#69;.md">x</a>', "E.md", f'<a href="{BLOB}/E.md">x</a>', id="html-attribute-entity"
+            ),
+            pytest.param(r"[x](a\)b.md)", "a)b.md", f"[x]({BLOB}/a%29b.md)", id="backslash-escaped-parenthesis"),
+            pytest.param("[x](a(b(c)).md)", "a(b(c)).md", f"[x]({BLOB}/a%28b%28c%29%29.md)", id="nested-parentheses"),
+        ],
+    )
+    def test_parser_decodes_link_destinations(
+        self, rewriter: ModuleType, checkout: Path, text: str, filename: str, expected: str
+    ) -> None:
+        """Look up the decoded file name and encode it for the output URL."""
+        (checkout / filename).touch()
+        assert rewriter.absolutize(text, "org/repo", "abc123", checkout)[0] == expected
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            pytest.param('Write href="missing.svg" in prose.', id="prose-href"),
+            pytest.param('Write src="missing.svg" in prose.', id="prose-src"),
+            pytest.param("<pre>\n[x](missing.svg)\n</pre>\n", id="markdown-in-raw-html-block"),
+            pytest.param("<!-- comment --> [x](missing.svg)\n", id="markdown-on-html-comment-line"),
+            pytest.param("<!-- open comment\n\n[x](missing.svg)\n", id="unclosed-html-comment-block"),
+            pytest.param("- > ```\n  > [x](missing.svg)\n  > ```\n", id="fence-in-quote-on-list-marker"),
+            pytest.param('[x](\nmissing.svg "unfinished)\n', id="multiline-link-with-unclosed-title"),
+            pytest.param("-     [x](missing.svg)\n", id="indented-code-on-list-marker"),
+            pytest.param("There is no link ](missing.svg) here.", id="link-without-opening-bracket"),
+            pytest.param(r"\[x](missing.svg)", id="escaped-opening-bracket"),
+            pytest.param('`<img src="missing.svg">`', id="code-span-with-html"),
+            pytest.param('```html\n<a href="missing.svg">x</a>\n```\n', id="fenced-code-with-html"),
+            pytest.param('<!-- <a href="missing.svg">x</a> -->', id="html-tag-in-comment"),
+            pytest.param('Text <script>"<img src=missing.svg>"</script>', id="html-tag-in-inline-script"),
+            pytest.param(
+                "[x](https://example.com) [x](//example.com) [x](mailto:x@y) [x](&#35;anchor)",
+                id="absolute-and-anchor-destinations",
+            ),
+            pytest.param("| a ` |\n| [License](LICENSE) ` |\n", id="pipe-rows-without-table-delimiter"),
+        ],
+    )
+    def test_parser_ignores_non_repository_links(self, rewriter: ModuleType, checkout: Path, text: str) -> None:
+        """Keep inert syntax and external links byte-for-byte unchanged."""
+        assert rewriter.absolutize(text, "org/repo", "abc123", checkout) == (text, [])
+
     def test_rejects_symlink_to_target_outside_checkout(self, rewriter: ModuleType, checkout: Path) -> None:
         """A relative link cannot point through a symlink to an existing external file."""
         outside = checkout.parent / "outside.svg"
@@ -492,3 +608,20 @@ class TestCommandLine:
         readme.write_text("![chart](docs/assets/gone.svg)\n", encoding="utf-8")
         result = run_cli(readme)
         assert (result.returncode, readme.read_text(encoding="utf-8")) == (1, "![chart](docs/assets/gone.svg)\n")
+
+    def test_ambiguous_source_exits_nonzero(self, checkout: Path) -> None:
+        """A rendered cell repeated verbatim inside a code span has an ambiguous source match."""
+        readme = checkout / "README.md"
+        original = b"[one](LICENSE)\n\n| [x](LICENSE) | `[x](LICENSE)` |\n|---|---|\n"
+        readme.write_bytes(original)
+        result = run_cli(readme)
+        assert result.returncode == 1
+        assert "cannot locate destination 'LICENSE' unambiguously on README line 3" in result.stderr
+        assert readme.read_bytes() == original
+
+    def test_preserves_line_endings(self, checkout: Path) -> None:
+        """Normalize line endings only for parsing so the CLI changes just the destination."""
+        readme = checkout / "README.md"
+        readme.write_bytes(b"Title\r\n\r> [x](\r\n> LICENSE)\r")
+        run_cli(readme).check_returncode()
+        assert readme.read_bytes() == f"Title\r\n\r> [x](\r\n> {BLOB}/LICENSE)\r".encode()

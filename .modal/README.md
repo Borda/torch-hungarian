@@ -11,7 +11,7 @@ Every test in `tests/unittests/test_triton.py` and `tests/integrations/test_rfde
 - the `triton` package,
 - at least `--min-devices` devices with compute capability 8.0 or newer. CI sets it to the leg's device count.
 
-A run in which pytest exits cleanly but no selected test passed also fails, with exit code 5 and a `NO TEST PASSED` line in the log. A test marked `xfail` that passes anyway (a non-strict XPASS) counts as a passing pytest outcome. The JUnit pass count does not identify which device the test used. An expected failure (XFAIL) counts as skipped. T4 (`sm_75`) therefore fails the gate rather than passing with a fully skipped suite. Use L4, A10, L40S, A100, or H100.
+A run in which pytest exits cleanly but no selected test passed also fails, with exit code 5 and a `NO TEST PASSED` line in the log. The project sets `xfail_strict = true`, so a test marked `xfail` that passes anyway fails the run instead of counting as a pass. The runner also writes the totals line from pytest's JUnit report to `test-outputs/pytest-totals.txt`, which the pull request comment prefers to the totals it would read from the log text. The JUnit pass count does not identify which device the test used. An expected failure (XFAIL) counts as skipped. T4 (`sm_75`) therefore fails the gate rather than passing with a fully skipped suite. Use L4, A10, L40S, A100, or H100.
 
 ## Local use
 

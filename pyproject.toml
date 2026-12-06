@@ -31,6 +31,7 @@ dependencies = [
 # Unpinned tooling for local development, so a checkout never replaces the
 # PyTorch build the machine already has.
 test = [
+    "markdown-it-py",
     "pandas",
     "pytest",
     "tqdm",
@@ -44,6 +45,8 @@ develop = [
     "triton==3.4.0; platform_system == 'Linux' and platform_machine == 'x86_64'",
     "scipy==1.15.3",
     "numpy==2.2.6",
+    # The README link rewriter's parser, pinned to the version publish-pkg.yml installs.
+    "markdown-it-py==4.3.0",
     "pandas==2.3.3",
     "pytest==9.1.1",
     "tqdm==4.67.1",
@@ -80,6 +83,7 @@ where = [
 version = { attr = "torch_linear_assignment.__version__" }
 
 [tool.pytest.ini_options]
+xfail_strict = true
 markers = [
     "multi_device: needs two or more CUDA devices; the GPU test workflow runs these on a multi-GPU leg",
 ]

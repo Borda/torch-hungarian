@@ -395,10 +395,10 @@ def verdict(
 ) -> str:
     """State whether a comparison meets its preset's gain or guard requirement.
 
-    Each selected preset's gain must exceed the median absolute per-shape reference drift. Other presets
-    must keep the median candidate ratio within ``median_guard`` and the worst one within ``guard``. A
-    subset of any preset's workload, whether the passes disagree or all omit the same shapes, only
-    supports a diagnostic table.
+    Each preset in ``gain_presets`` must show a gain that exceeds the median absolute per-shape reference
+    drift. All other presets, or every preset when ``gain_presets`` is empty, must keep the median candidate
+    ratio within ``median_guard`` and the worst one within ``guard``. A subset of any preset's workload,
+    whether the passes disagree or all omit the same shapes, only supports a diagnostic table.
     """
     if not is_complete(comparison):
         return f"INCOMPLETE: {comparison.preset} lacks full matched shape coverage"
@@ -657,11 +657,14 @@ def _gain_presets_error(gain_presets: tuple[str, ...], presets: tuple[str, ...])
     if not excluded:
         return None
     accepted = [preset for preset in gain_presets if preset in presets] or list(presets)
-    return (
+    message = (
         f"--gain-presets must be a subset of --presets; not in --presets: {', '.join(excluded)}; "
         f"pass --gain-presets={','.join(accepted)} or add {', '.join(excluded)} to --presets "
         f"(--gain-presets defaults to {','.join(DEFAULT_GAIN_PRESETS)})"
     )
+    if gain_presets == DEFAULT_GAIN_PRESETS:
+        message += ". For a guard-only run, pass --gain-presets=none."
+    return message
 
 
 def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
@@ -683,7 +686,8 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--gain-presets",
         default=",".join(DEFAULT_GAIN_PRESETS),
-        help="comma-separated subset of --presets that must show a gain (default: %(default)s)",
+        help="comma-separated subset of --presets that must show a gain, or 'none' for a guard-only run "
+        "(default: %(default)s)",
     )
     parser.add_argument(
         "--gain-threshold",
@@ -719,15 +723,20 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error(f"--presets accepts only {', '.join(PRESET_SHAPES)}; unsupported: {', '.join(unsupported)}")
     if len(set(arguments.presets)) != len(arguments.presets):
         parser.error("--presets names a preset more than once")
-    arguments.gain_presets = tuple(filter(None, arguments.gain_presets.split(",")))
-    if not arguments.gain_presets:
+    gain_presets = tuple(filter(None, arguments.gain_presets.split(",")))
+    if arguments.gain_presets == "none":
+        gain_presets = ()
+    elif "none" in gain_presets:
+        parser.error("--gain-presets=none must be used alone")
+    elif not gain_presets:
         parser.error("--gain-presets must name at least one preset")
-    if unsupported := sorted(set(arguments.gain_presets) - set(PRESET_SHAPES)):
+    if unsupported := sorted(set(gain_presets) - set(PRESET_SHAPES)):
         parser.error(f"--gain-presets accepts only {', '.join(PRESET_SHAPES)}; unsupported: {', '.join(unsupported)}")
-    if len(set(arguments.gain_presets)) != len(arguments.gain_presets):
+    if len(set(gain_presets)) != len(gain_presets):
         parser.error("--gain-presets names a preset more than once")
-    if error := _gain_presets_error(arguments.gain_presets, arguments.presets):
+    if error := _gain_presets_error(gain_presets, arguments.presets):
         parser.error(error)
+    arguments.gain_presets = gain_presets
     return arguments
 
 
