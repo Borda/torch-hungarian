@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.3.0 - 2026-12-06
 
 ### Changed
 
@@ -9,24 +9,42 @@
 - Show one running case count across the same-session A/B benchmark; the candidate's benchmark must report its workload size with `--count-cases`.
 - Let the same-session A/B benchmark require a gain on either or both workloads with `--gain-presets`, defaulting to `rfdetr`.
 - Rework how the hosted GPU lanes check and report their runs:
-  - Accept only a bare GPU type in the `gpu` input, so `L4:2` is rejected and the device count comes from `nb_devices`. Manual benchmark dispatch checks that the selected revision defines the chosen preset before starting Modal.
-  - Select the two-GPU isolation tests by name on a revision that predates the `multi_device` marker, and comment on the pull request and remove the label when the resolver step fails instead of leaving the label in place.
+  - Accept only a bare GPU type in the `gpu` input, so `L4:2` is rejected and the device count comes from `nb_devices`. Manual benchmark dispatch checks that the selected revision defines the chosen preset before starting Modal, and manual test dispatch checks that it has a Modal runner and a `modal` dependency group before installing the client.
+  - Select the two-GPU isolation tests by name on a revision that predates the `multi_device` marker. When the resolver step fails, remove the label instead of leaving it in place, then comment on the pull request and say whether the label was removed.
   - Mark the pull request comments with an outcome marker (✅ success, ❌ failure, 🚫 cancelled, ⏭️ skipped, ❔ unknown), and give a heading for any outcome but success its name in words.
-  - Match only pytest's real final line for the test comment's totals, so a diagnostic such as `2 failed in 0.10s` in a log is not mistaken for it, and say so when a log has none. A log or table that contains a Markdown fence no longer breaks the comment.
-  - List every unmeasured benchmark record in the run summary, and keep the pull request comment to the table and up to 20 records per preset, with the rest in the run summary and the uploaded JSONL. Report a preset whose results or results table are missing as ⚠️ rather than green, and list the unmeasured records the JSONL holds even when the table is missing.
+  - Match pytest's final totals line for the test comment, so a diagnostic such as `2 failed in 0.10s` in a log is not mistaken for it, and say so when a log has none. A log or table that contains a Markdown fence no longer breaks the comment.
+  - List the unmeasured benchmark records in the run summary, every one while they fit its size limit, and keep the pull request comment to the table and up to 20 records per preset, with the rest in the run summary and the uploaded JSONL. Report a preset whose results or results table are missing, or whose JSONL holds no measured record, as ⚠️ rather than green, and list the unmeasured records the JSONL holds even when the table is missing. Report a test leg whose pytest log is missing, blank or without a totals line, or whose totals record no passed test, the same way.
+  - When the benchmark resolver step fails on a pull request, remove the label and comment, saying whether the label was removed.
+  - Save no benchmark table when a Modal run prints none or fails the GPU gate, remove a table an earlier local run left, and have the report treat the no-table placeholder an older runner saved as a missing table.
 - Make `make install-rfdetr` refuse to run on a platform other than Linux unless `RFDETR_ANY_PLATFORM=1` is set, and install nothing in that case. Make `make validate-gpu` say that it is a local run and name the hosted Modal triggers.
-- Rewrite reference-style link definitions in `.github/scripts/readme_absolute_urls.py` like inline links, and leave fenced code, indented code and inline code spans alone.
-- Fail the Modal test lane with pytest's no-tests code 5 when the run exits cleanly but no selected test passed, such as a CUDA-only selection that skips on the host. The log ends with `NO TEST PASSED` and the reason. Refuse a comma-separated `MODAL_GPU` for benchmark and `ab` runs, which measure one device, and start their saved tables with `GPU: <device used> (requested <request>)`.
+- Rewrite reference-style link definitions in `.github/scripts/readme_absolute_urls.py` like inline links, and leave fenced code, indented code and inline code spans alone where its partial Markdown model recognises them; the script's docstring gives known exceptions.
+- Fail the Modal test lane with pytest's no-tests code 5 when the run exits cleanly but no selected test passed, such as a CUDA-only selection that skips on the host. The log ends with `NO TEST PASSED` and the reason. Refuse a comma-separated `MODAL_GPU`, or a device count above one such as `L4:2`, for benchmark and `ab` runs, which measure one device, and start their saved tables with `GPU: <device used> (requested <request>)`.
+- Require `--gain-presets wide` on a same-session A/B run that selects only `wide`. `--presets wide` alone, which v0.2.0 accepted as a slowdown check, now exits with a usage error, and naming `wide` in `--gain-presets` makes it require a gain. ([#16](https://github.com/Borda/torch-hungarian/pull/16))
+- Run both hosted Modal GPU workflows in the Modal environment `develop` instead of `torch-hungarian`, so the Modal workspace needs an environment of that name. ([#16](https://github.com/Borda/torch-hungarian/pull/16))
+- Add README tables comparing warm latency across versions on L4, A100 and H100. ([#19](https://github.com/Borda/torch-hungarian/pull/19))
+- Add opt-in compiled tie tests at 32,767 and 32,768 columns, enabled with `TORCH_LINEAR_ASSIGNMENT_WIDE_KERNEL_TESTS=1`. ([#19](https://github.com/Borda/torch-hungarian/pull/19))
+- Stop the animations in the README illustrations for readers who prefer reduced motion. ([#15](https://github.com/Borda/torch-hungarian/pull/15))
+- Document `MODAL_IMAGE_BUILDER_VERSION=2025.06` for a fresh Modal workspace. ([#15](https://github.com/Borda/torch-hungarian/pull/15))
 
 ### Fixed
 
+- Correct the README description of the algorithm: prices start at zero, reduced costs can start negative, and the certificate states that no reduced cost is negative at the end. ([#15](https://github.com/Borda/torch-hungarian/pull/15))
+- Correct the Modal guide on which revisions the manual dispatches and the A/B reference accept and which older revisions default to two device legs. Document the `modal environment create develop` setup step and that a non-strict XPASS counts as a passed test.
 - Return the result for a cost with no problems, no workers or no tasks without a host solve. `batch_linear_assignment` and `batch_linear_assignment_indices` used to make one SciPy call per problem, and the indices call built the full `(B, W)` assignment first, so a large `(B, W, 0)` input could exhaust memory. The result is built on the input's device, and an empty cost on a device that cannot copy to the host, such as `meta`, now returns instead of raising.
 - Close gaps in the benchmark harness and the A/B comparison:
   - Exit nonzero on an exact-parity failure even with `--allow-incomplete`, which now waives only incomplete measurements.
   - Withhold the CPU/GPU speedup when the rows are not comparable: the public call ran SciPy, the two lanes solved different inputs, or a round did not complete. The table cell shows `withheld` with the reason listed below it, and JSONL records carry `speedup_withheld` instead of `speedup_vs_scipy_cpu`. A row shows exact parity only when every round completed.
   - Label batches that the public call solves with SciPy on purpose, while Triton could run, as `scipy_host_routed` instead of `scipy_fallback`. `--expect-implementation triton` accepts them, so `make benchmark BENCHMARK_ARGS="--batches 1"` works on a supported GPU. Such rows are never acceptance evidence.
   - Free each launch's workspace before the next one in the CUDA-event timing, which kept two workspaces alive.
-  - Accept a reference revision from before v0.2.0 in the A/B comparison, which wrote a different measurement-scope label and was always rejected. Reject a record whose warm-median aggregate contradicts its per-round medians, and reject `--presets` names other than `rfdetr` and `wide`. An `INCOMPLETE` comparison now writes its tables and then exits with code 3, so the Modal lane fails instead of passing without a verdict; a `FAIL` verdict still exits 0.
+  - Accept a reference revision from before v0.2.0 in the A/B comparison, which wrote a different measurement-scope label and was always rejected. Reject a record whose warm-median aggregate contradicts its per-round medians, and reject `--presets` names other than `rfdetr` and `wide`. An `INCOMPLETE` comparison now writes its tables and then exits with code 3, so the Modal lane fails instead of passing without a verdict; a `FAIL` verdict still exits 0. A candidate that measures none of the reference's shapes now ends the same way instead of stopping the run with an error.
+  - Count a historical revision's tqdm progress bar in the same-session A/B benchmark's running case count.
+  - Reject a NaN, infinite or non-positive `--gain-threshold`, `--median-guard` or `--guard`, and a `--process-rounds` below 1, with a usage error in the A/B benchmark. Print a custom limit in full, so `--median-guard 1.025` no longer reads as `1.02`, print a measured ratio, gain or drift with more decimals when rounding would make it read against the verdict, and name the `--gain-presets` value to pass when it falls outside `--presets`.
+- Close gaps in the GPU run reports:
+  - Report a benchmark preset whose JSONL records are missing or empty as a warning, even when its results table is present.
+  - Read a benchmark JSONL line that is not an object with a string `status`, such as `null`, as an unparsable record instead of failing the report. A record's backend, shape or diagnostic is left out when it is not in the expected form.
+  - Size the reports in UTF-8 bytes and cut tables and logs between characters, so a table of wide characters no longer drops the limitations from the run summary. When even records with a clipped status and diagnostic do not fit, the run summary lists up to 100 unmeasured records per preset. The pull request comment says the run summary lists every record only when it does, and does not send readers there when it lists none.
+  - Read ruled test totals only from a log that holds a pytest session header and bare totals only from one that holds none, show none that a fatal interpreter error follows, and keep a quiet run's totals when an interpreter shutdown notice follows them. A test that prints its own session header and totals in a quiet run, as a `pytester` test does, can still put those in the comment.
+- Make `.github/scripts/readme_absolute_urls.py` read blockquotes, `<path>` destinations, destinations on the next line and parentheses in paths, count a reference definition only where Markdown starts one, and leave HTML comments alone. A paragraph line that only looks like a definition no longer fails the build. A destination with percent escapes or `..` segments is checked and rewritten as the file it names, and one that leaves the checkout, through a symlink too, aborts the run. An inline link counts only when it is complete through its closing parenthesis, and `<!--` in a link title or after a backslash reads as text.
 
 ## v0.2.0 - 2026-12-02
 
