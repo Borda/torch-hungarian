@@ -261,7 +261,7 @@ def _parsed_spans(token: Token) -> Iterator[tuple[str, _Span]]:
     """Yield destinations owned by this token, excluding reference uses and image alt text."""
     if token.type == "definition":
         url = token.meta["url"]
-        if isinstance(url, _MarkdownURL):
+        if isinstance(url, _MarkdownURL) and not url.source.lstrip().startswith("[^"):
             yield url.source, url.span
     elif token.type == "html_block":
         for span in _HTMLTargets(token.content).spans:
