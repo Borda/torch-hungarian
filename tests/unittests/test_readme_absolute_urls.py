@@ -191,6 +191,9 @@ class TestAbsolutize:
             pytest.param('```\n[x]: missing.svg "a `b`"\n```\n', id="definition-with-backticks-in-fence"),
             pytest.param("```\n[x]: missing.svg\n```\n", id="reference-definition-in-fence"),
             pytest.param("[^1]: missing note\n", id="footnote"),
+            # CommonMark reads a one-word footnote body as a reference definition, but it is footnote prose.
+            pytest.param("[^n]: LICENSE\n", id="single-word-footnote-naming-an-existing-file"),
+            pytest.param("[^n]: missing\n", id="single-word-footnote-naming-a-missing-file"),
             pytest.param("[x]: missing words here\n", id="not-a-definition"),
         ],
     )
