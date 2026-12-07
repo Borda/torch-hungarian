@@ -26,7 +26,7 @@ import tempfile
 import time
 from collections.abc import Callable, Iterable
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import pandas as pd
@@ -36,6 +36,8 @@ from scipy.optimize import linear_sum_assignment
 from tqdm.auto import tqdm
 
 from torch_linear_assignment import batch_linear_assignment
+
+_SolverResult = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
 
 _WORKER_RECORD_PREFIX = "__TLA_BENCHMARK_RECORD__="
 _DEFAULT_WORKER_TIMEOUT_SECONDS = 900.0
@@ -53,6 +55,7 @@ _VALIDATION_MODES = (
     "infeasibility_flag_only",
     "full",
 )
+_PUBLIC_VALIDATION_MODES = {"full", "off"}
 
 #: Default workload, a cross product of one worker count with tasks and batches.
 _DEFAULT_WORKERS = 300
@@ -116,13 +119,13 @@ def _positive_finite_seconds(value: str) -> float:
 
 
 def _arguments() -> argparse.Namespace:
-    """Parse the reproducible Issue 32 benchmark configuration."""
+    """Parse the benchmark configuration and validate the selected lanes."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--backends",
         type=_csv_values,
         default=["scipy", "public_cuda"],
-        help="comma-separated: scipy,public_cuda,triton",
+        help="comma-separated: scipy,public_cuda,public_indices,triton",
     )
     parser.add_argument(
         "--preset",
@@ -141,7 +144,7 @@ def _arguments() -> argparse.Namespace:
         "--validation-modes",
         type=_csv_values,
         default=["full", "off", "nonfinite_only", "infeasibility_flag_only"],
-        help="private Triton validation modes; other backends use full only",
+        help="Triton uses all requested modes; public_indices uses full and off; other backends use full",
     )
     parser.add_argument("--seed", type=int, default=320)
     parser.add_argument(
@@ -209,6 +212,7 @@ def _arguments() -> argparse.Namespace:
     unknown_backends = set(arguments.backends) - {
         "scipy",
         "public_cuda",
+        "public_indices",
         "triton",
     }
     unknown_dtypes = set(arguments.dtypes) - _DTYPES.keys()
@@ -219,6 +223,8 @@ def _arguments() -> argparse.Namespace:
         parser.error(f"unknown dtypes: {sorted(unknown_dtypes)}")
     if unknown_validation_modes:
         parser.error(f"unknown validation modes: {sorted(unknown_validation_modes)}")
+    if "public_indices" in arguments.backends and not _validation_modes("public_indices", arguments.validation_modes):
+        parser.error("public_indices requires --validation-modes to include full or off")
     if arguments.workers <= 0 or arguments.warmup < 0 or arguments.repetitions <= 0 or arguments.process_rounds <= 0:
         parser.error("workers/repetitions/process-rounds must be positive and warmup non-negative")
     return arguments
@@ -290,16 +296,23 @@ def _nvidia_smi_metadata() -> dict[str, Any]:
 
 
 def _source_metadata() -> dict[str, str | None]:
-    """Bind evidence to the benchmark source and installed package origin."""
+    """Identify the benchmark script, measured checkout, and imported package."""
     execution_path = Path(__file__).resolve()
-    script_path = Path(os.environ.get("TLA_BENCHMARK_SOURCE_PATH", execution_path)).resolve()
+    checkout = os.environ.get("TLA_BENCHMARK_CHECKOUT")
+    if checkout is None:
+        script_path = Path(os.environ.get("TLA_BENCHMARK_SOURCE_PATH", execution_path)).resolve()
+        git_directory = script_path.parent.parent
+        revision = os.environ.get("TLA_BENCHMARK_GIT_REVISION")
+    else:
+        script_path = execution_path
+        git_directory = Path(checkout).resolve()
+        revision = None
     package_module = importlib.import_module("torch_linear_assignment")
     package_origin = getattr(package_module, "__file__", None)
     package_path = Path(package_origin).resolve() if package_origin else None
     assignment_module = importlib.import_module("torch_linear_assignment.assignment")
     assignment_origin = getattr(assignment_module, "__file__", None)
     assignment_path = Path(assignment_origin).resolve() if assignment_origin else None
-    revision = os.environ.get("TLA_BENCHMARK_GIT_REVISION")
     dirty = "unavailable"
     if revision is None:
         try:
@@ -307,7 +320,7 @@ def _source_metadata() -> dict[str, str | None]:
                 ["git", "rev-parse", "HEAD"],
                 capture_output=True,
                 check=True,
-                cwd=script_path.parent.parent,
+                cwd=git_directory,
                 text=True,
                 timeout=10,
             ).stdout.strip()
@@ -320,7 +333,7 @@ def _source_metadata() -> dict[str, str | None]:
                 ["git", "status", "--porcelain"],
                 capture_output=True,
                 check=True,
-                cwd=script_path.parent.parent,
+                cwd=git_directory,
                 text=True,
                 timeout=10,
             ).stdout.strip()
@@ -381,7 +394,7 @@ def _backend_implementation(backend: str, cost: torch.Tensor) -> str:
     A cost the public call solves with SciPy is ``scipy_host_routed`` when Triton was usable for it, so
     the package chose the host for a small batch, and ``scipy_fallback`` otherwise.
     """
-    if backend != "public_cuda":
+    if backend not in {"public_cuda", "public_indices"}:
         return backend
 
     if "torch_linear_assignment._triton" in sys.modules:
@@ -438,14 +451,20 @@ def _scipy_oracle(cost: torch.Tensor) -> torch.Tensor:
 def _backend_callable(
     backend: str,
     validation: str,
-) -> Callable[[torch.Tensor], torch.Tensor] | None:
-    """Resolve the public entry point, the SciPy oracle, or the private Triton adapter."""
+) -> Callable[[torch.Tensor], _SolverResult] | None:
+    """Resolve the selected solver from the imported package."""
     if backend == "scipy":
         return _scipy_oracle
     if backend == "public_cuda":
         return batch_linear_assignment
 
     assignment_module = importlib.import_module("torch_linear_assignment.assignment")
+    if backend == "public_indices":
+        solve_indices = getattr(assignment_module, "batch_linear_assignment_indices", None)
+        if solve_indices is None:
+            return None
+        return lambda cost: solve_indices(cost, validate=validation)
+
     triton_loader = getattr(assignment_module, "_load_triton_backend", None)
     if triton_loader is None:
         return None
@@ -459,9 +478,9 @@ def _backend_callable(
 
 
 def _time_call(
-    operation: Callable[[torch.Tensor], torch.Tensor],
+    operation: Callable[[torch.Tensor], _SolverResult],
     cost: torch.Tensor,
-) -> tuple[float, torch.Tensor]:
+) -> tuple[float, _SolverResult]:
     """Measure one call with synchronization only at the sample boundary."""
     if cost.is_cuda:
         torch.cuda.synchronize(cost.device)
@@ -479,7 +498,7 @@ def _kernel_outputs_match(outputs: tuple[torch.Tensor, ...], *, tall: bool, expe
 
 
 def _kernel_event_timing(
-    cost: torch.Tensor, implementation: str, repetitions: int, expected: torch.Tensor
+    cost: torch.Tensor, implementation: str, repetitions: int, expected: torch.Tensor, *, backend: str | None = None
 ) -> dict[str, Any]:
     """Time the Triton solve and in-kernel validation without host readback.
 
@@ -488,6 +507,8 @@ def _kernel_event_timing(
     extension have no such entry point and report ``unavailable``, which does not make a case
     incomplete. The private entry point is looked up only after the measured call has loaded it.
     """
+    if backend == "public_indices":
+        return {"status": "unavailable", "reason": "kernel timing does not launch with pair output"}
     solve = getattr(sys.modules.get("torch_linear_assignment._triton"), "_solve", None)
     if not cost.is_cuda or implementation != "triton" or solve is None:
         return {"status": "unavailable", "reason": f"no Triton kernel entry point for {implementation!r}"}
@@ -637,21 +658,64 @@ def _output_contract(
     return cpu_actual, violations, details
 
 
+def _pair_output_contract(
+    actual: _SolverResult, shape: torch.Size, device: torch.device
+) -> tuple[torch.Tensor | None, list[str], dict[str, Any]]:
+    """Validate public pairs before scattering them into a CPU assignment map."""
+    batch, workers, tasks = shape
+    expected = {"shape": [batch, min(workers, tasks)], "dtype": str(torch.long), "device": str(device)}
+    details: dict[str, Any] = {
+        "expected": expected,
+        "rows_range": [0, workers - 1],
+        "cols_range": [0, tasks - 1],
+    }
+    if not isinstance(actual, tuple) or len(actual) != 2 or not all(isinstance(part, torch.Tensor) for part in actual):
+        details["actual_type"] = type(actual).__name__
+        return None, ["pair_output"], details
+
+    violations = []
+    for name, tensor in zip(("rows", "cols"), actual):
+        observed = {"shape": list(tensor.shape), "dtype": str(tensor.dtype), "device": str(tensor.device)}
+        details[name] = observed
+        violations.extend(f"{name}_{field}" for field, value in observed.items() if value != expected[field])
+    if violations:
+        return None, violations, details
+
+    # Check values on the host so parity does not allocate CUDA memory inside the warm memory boundary.
+    rows, cols = (part.detach().cpu() for part in actual)
+    if ((rows < 0) | (rows >= workers)).any():
+        violations.append("rows_range")
+    if ((cols < 0) | (cols >= tasks)).any():
+        violations.append("cols_range")
+    if (rows[:, 1:] <= rows[:, :-1]).any():
+        violations.append("rows_order")
+    if violations:
+        return None, violations, details
+
+    assignment = torch.full((batch, workers), -1, dtype=torch.long, device="cpu")
+    assignment.scatter_(1, rows, cols)
+    return assignment, violations, details
+
+
 def _parity_diagnostics(
     *,
     cost: torch.Tensor,
     expected: torch.Tensor,
-    actual: torch.Tensor,
+    actual: _SolverResult,
     result_call: str,
     expected_device: torch.device,
+    pair_output: bool = False,
 ) -> dict[str, Any] | None:
     """Describe the first exact-parity failure with enough evidence to replay it."""
-    cpu_actual, contract_violations, output_contract = _output_contract(
-        actual=actual,
-        expected=expected,
-        expected_device=expected_device,
-        tasks=cost.shape[2],
-    )
+    if pair_output:
+        cpu_actual, contract_violations, output_contract = _pair_output_contract(actual, cost.shape, expected_device)
+    else:
+        cpu_actual, contract_violations, output_contract = _output_contract(
+            actual=cast(torch.Tensor, actual),
+            expected=expected,
+            expected_device=expected_device,
+            tasks=cost.shape[2],
+        )
     input_bytes = cost.contiguous().view(torch.uint8).numpy().tobytes()
     diagnostics = {
         "input_sha256": hashlib.sha256(input_bytes).hexdigest(),
@@ -662,6 +726,7 @@ def _parity_diagnostics(
     if contract_violations:
         return diagnostics
 
+    assert cpu_actual is not None
     mismatched = (cpu_actual != expected).any(dim=1)
     mismatched_indices = mismatched.nonzero().flatten().tolist()
     if not mismatched_indices:
@@ -689,7 +754,7 @@ def _parity_failure_record(
     base: dict[str, Any],
     cost: torch.Tensor,
     expected: torch.Tensor,
-    actual: torch.Tensor,
+    actual: _SolverResult,
     result_call: str,
     expected_device: torch.device,
 ) -> dict[str, Any] | None:
@@ -700,6 +765,7 @@ def _parity_failure_record(
         actual=actual,
         result_call=result_call,
         expected_device=expected_device,
+        pair_output=base.get("backend") == "public_indices",
     )
     if diagnostics is None:
         return None
@@ -1390,7 +1456,7 @@ def _case_record(
         del result
     warm_memory = _finish_memory_boundary(benchmark_cost, warm_memory)
     # After the memory boundary closes, so the extra launches do not count in the warm peak.
-    kernel_timing = _kernel_event_timing(benchmark_cost, implementation, repetitions, oracle)
+    kernel_timing = _kernel_event_timing(benchmark_cost, implementation, repetitions, oracle, backend=backend)
     if kernel_timing.get("status") == "parity_failed":
         return {
             **base,
@@ -1438,7 +1504,9 @@ def _case_record(
             "samples_required": cold_samples_required,
         },
         "parity": {"oracle": "scipy_promoted", "exact": True},
-        "acceptance_eligible": backend in {"public_cuda", "triton"} and implementation in _GPU_IMPLEMENTATIONS,
+        "acceptance_eligible": (
+            backend in {"public_cuda", "public_indices", "triton"} and implementation in _GPU_IMPLEMENTATIONS
+        ),
         "exclusions": [
             "GPU driver and hardware state are observed but not reset between case processes",
             "logical workspace accounting is unavailable",
@@ -1447,8 +1515,12 @@ def _case_record(
 
 
 def _validation_modes(backend: str, requested: Iterable[str]) -> list[str]:
-    """Return private validation variants only for the Triton backend."""
-    return list(requested) if backend == "triton" else ["full"]
+    """Return the requested validation modes supported by the selected lane."""
+    if backend == "triton":
+        return list(requested)
+    if backend == "public_indices":
+        return [mode for mode in requested if mode in _PUBLIC_VALIDATION_MODES]
+    return ["full"]
 
 
 def _case_shapes(arguments: argparse.Namespace) -> list[tuple[int, int, int]]:

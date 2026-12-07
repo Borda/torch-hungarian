@@ -161,6 +161,8 @@ _AB_ALLOWED_ARGUMENTS = {
     "--median-guard",
     "--extra-candidates",
     "--presets",
+    "--call",
+    "--validate",
 }
 
 _SEPARATOR = "=" * 80
@@ -533,7 +535,8 @@ def run_revision_ab(reference: str, candidate: str, benchmark_args: str = "") ->
         reference: Full 40-character commit to compare against.
         candidate: Full 40-character commit under test.
         benchmark_args: Comparison options ``--process-rounds``, ``--gain-threshold``, ``--gain-presets``,
-            ``--guard``, ``--median-guard``, ``--extra-candidates``, and ``--presets``.
+            ``--guard``, ``--median-guard``, ``--extra-candidates``, ``--presets``, ``--call`` (``assignment``
+            or ``indices``), and ``--validate`` (``full`` or, for ``indices`` only, ``off``).
 
     Returns:
         The exit code, the success flag, every record as JSONL in ``pytest_output``, the ratio tables and
