@@ -119,6 +119,35 @@ test('describeLimitations keeps the lines of a diagnostic with CRLF or CR ending
   assert.equal(text, '**Limitations (not measured):**\n\n- `x`:\n  ```\n  first\n  second\n  third\n  fourth\n  ```\n\n');
 });
 
+test('describeLimitations bounds fences for diagnostics with long backtick runs', () => {
+  const text = describeLimitations([failure(`sample\r${'`'.repeat(255)}\rtail`)]);
+  assert.doesNotMatch(text, /`{18}/);
+  const fence = '`'.repeat(17);
+  assert.ok(text.includes(`  ${fence}\n  sample\n  ${'`'.repeat(16)}…\n  tail\n  ${fence}\n`));
+});
+
+test('describeLimitations bounds code spans for diagnostics with long backtick runs', () => {
+  const records = [failure(`${'`'.repeat(80)} tail`)];
+  const text = describeLimitations(records);
+  assert.doesNotMatch(text, /`{18}/);
+  const delimiter = '`'.repeat(17);
+  const span = `: ${delimiter} ${'`'.repeat(16)}… tail ${delimiter}\n`;
+  assert.ok(text.includes(span));
+  assert.ok(describeLimitations(records, { messageChars: 22, multiline: false }).includes(span));
+});
+
+test('describeLimitations starts a blank-status record with an unknown status span', () => {
+  const record = { status: ' ', backend: 'cuda', detail: 'a\rb' };
+  const item = '\n- `unknown` `cuda`:\n  ```\n  a\n  b\n  ```\n';
+  assert.ok(describeLimitations([record]).includes(item));
+  assert.ok(describeLimitations([{ ...record, status: ' '.repeat(10) }], { messageChars: 4 }).includes(item));
+});
+
+test('describeLimitations indents only Markdown line endings inside diagnostic blocks', () => {
+  const text = describeLimitations([failure('a\u2028b\u2029c\u0085d\ne')]);
+  assert.ok(text.includes('\n  a\u2028b\u2029c\u0085d\n  e\n'));
+});
+
 test('describeLimitations bounded for the comment clips diagnostics and says how many records it left out and where', () => {
   const records = Array.from({ length: 25 }, () => failure('x'.repeat(4000)));
   const text = describeLimitations(records, { maxListed: 20, messageChars: 300, multiline: false, artifact: 'the `gpu-benchmark-wide` artifact', summaryListsAll: true });
@@ -415,11 +444,12 @@ test('buildReport keeps the limitations in a run summary whose table holds a lon
   assert.match(body, /- `worker_failed` `triton` 1 x 2 x 3: `boom`/);
 });
 
-test('buildReport keeps the start of a table that a long backtick run follows', () => {
+test('buildReport fits a table in the comment after shortening its long backtick run', () => {
   const dir = outputs({ 'benchmark-wide.txt': `first result\n${'`'.repeat(40000)}`, 'benchmark-wide.jsonl': jsonl([measured]) });
   const { comment } = build({ presets: ['wide'], presetResults: { wide: 'success' }, outputDir: dir });
-  assert.match(comment, /\nfirst result\n/);
-  assert.match(comment, /\.\.\. truncated, see the workflow artifact/);
+  const fence = '`'.repeat(17);
+  assert.ok(comment.includes(`${fence}\nfirst result\n${'`'.repeat(16)}…\n${fence}\n`));
+  assert.doesNotMatch(comment, /\.\.\. truncated, see the workflow artifact/);
   assert.ok(Buffer.byteLength(comment, 'utf8') < GITHUB_COMMENT_LIMIT, `comment is ${Buffer.byteLength(comment, 'utf8')} bytes`);
 });
 

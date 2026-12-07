@@ -100,14 +100,19 @@ function longestBacktickRun(text) {
   return longest;
 }
 
-/** A fence that no line of the text can close, so captured output cannot end the code block early. */
+/** Cap captured runs at 16 backticks plus an ellipsis so Markdown accepts the resulting delimiters. */
+function shortenBacktickRuns(text) {
+  return text.replace(/`{17,}/g, `${'`'.repeat(16)}…`);
+}
+
+/** A fence of 3 to 17 backticks for shortened text, longer than any run that could close it. */
 function codeFence(text) {
   return '`'.repeat(Math.max(3, longestBacktickRun(text) + 1));
 }
 
-/** Captured text as a one-line code span, so it can neither add Markdown nor break the list it sits in. */
+/** A one-line code span with at most 17 delimiter backticks, so the renderer keeps captured Markdown literal. */
 function inlineCode(text) {
-  const flat = text.replace(/\s+/g, ' ').trim();
+  const flat = shortenBacktickRuns(text).replace(/\s+/g, ' ').trim();
   if (!flat) return '';
   const ticks = '`'.repeat(longestBacktickRun(flat) + 1);
   // CommonMark strips one space from each end, which lets a span start or end with a backtick.
@@ -116,30 +121,31 @@ function inlineCode(text) {
 }
 
 /**
- * The longest start of `text` that fits `limit` bytes together with the fence it needs.
+ * The longest start of the shortened text that fits `limit` bytes together with the fence it needs.
  *
  * A fence has at least three backticks and one more than the longest run it encloses. The wrapper around a
  * block already reserves two three-backtick fences, so only what a longer pair adds comes out of the limit,
  * and only a run inside the kept start lengthens them.
  */
 function fencedPrefix(text, limit) {
+  const shortened = shortenBacktickRuns(text);
   const fits = prefix => byteSize(prefix) + 2 * Math.max(0, longestBacktickRun(prefix) - 2) <= limit;
-  const whole = cutToBytes(text, limit);
+  const whole = cutToBytes(shortened, limit);
   if (fits(whole)) return whole;
   let low = 0;
   let high = limit;
   while (low < high) {
     const middle = Math.ceil((low + high) / 2);
-    if (fits(cutToBytes(text, middle))) low = middle;
+    if (fits(cutToBytes(shortened, middle))) low = middle;
     else high = middle - 1;
   }
-  return cutToBytes(text, low);
+  return cutToBytes(shortened, low);
 }
 
 /** A collapsed code block with the start of `text`, cut to fit `limit` bytes with `truncatedNote` after the cut. */
 function collapsedCode({ summary, text, limit, truncatedNote }) {
   let shown = fencedPrefix(text, limit);
-  if (shown.length < text.length) {
+  if (shown.length < shortenBacktickRuns(text).length) {
     shown += `\n${truncatedNote}\n`;
   } else if (!shown.endsWith('\n')) {
     // The closing fence must start its own line, or the text swallows it.
@@ -228,21 +234,24 @@ function toRecord(value) {
 }
 
 /** The diagnostic as a code span on the record's line, or as a code block under it when it spans several lines. */
-function formatMessage(message, multiline) {
+function formatMessage(message, multiline, messageChars) {
+  const clipped = clip(shortenBacktickRuns(message), messageChars);
   // Markdown ends a line at CRLF or a lone CR too, and the indent below must see each of them as one line end.
-  const lines = message.replace(/\r\n?/g, '\n');
+  const lines = clipped.replace(/\r\n?/g, '\n');
   if (!multiline || !lines.includes('\n')) return `: ${inlineCode(lines)}`;
   const block = lines.endsWith('\n') ? lines : `${lines}\n`;
   const fence = codeFence(block);
   // Indented to the list item's content, so the block stays inside the item.
-  return `:\n${`${fence}\n${block}${fence}`.replace(/^/gm, '  ')}`;
+  return `:\n  ${`${fence}\n${block}${fence}`.replace(/\n/g, '\n  ')}`;
 }
 
 /** One list line for a record, read by `toRecord`, that is not a measurement. */
 function describeRecord(record, { messageChars, multiline }) {
   const shape = record.shape ? ` ${record.shape.batch} x ${record.shape.workers} x ${record.shape.tasks}` : '';
-  const message = record.detail ? formatMessage(clip(record.detail, messageChars), multiline) : '';
-  return `- ${inlineCode(clip(record.status, messageChars))}${record.backend ? ` ${inlineCode(record.backend)}` : ''}${shape}${message}\n`;
+  const message = record.detail ? formatMessage(record.detail, multiline, messageChars) : '';
+  // A nonempty span keeps the list item's content at a two-space indent.
+  const status = record.status.trim() ? inlineCode(clip(shortenBacktickRuns(record.status), messageChars)) : '`unknown`';
+  return `- ${status}${record.backend ? ` ${inlineCode(record.backend)}` : ''}${shape}${message}\n`;
 }
 
 /** The line saying how many records a bounded list left out, and where the complete list is. */

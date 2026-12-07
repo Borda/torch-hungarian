@@ -35,7 +35,7 @@ const SESSION_HEADER = /^=+ test session starts =+$/;
 const RULED_TOTALS = new RegExp(String.raw`^=+ (${TOTALS}) =+$`);
 // With `-q` pytest prints no header, and its totals are a bare last line.
 const BARE_TOTALS = new RegExp(String.raw`^(${TOTALS})$`);
-// A passed test in the totals. A non-strict XPASS counts, as it does in the runner's own pass gate.
+// A passed test in the totals, as in the runner's own pass gate. An unexpected pass fails the run under `xfail_strict`.
 const PASSED_COUNT = /(?:^|, )0*[1-9]\d* x?passed(?=,|$)/;
 // The Modal runner writes this line after pytest's output when the run passed no test.
 const NO_TEST_PASSED = /^NO TEST PASSED: /;
@@ -78,10 +78,9 @@ function readLog(file) {
  * the log, or come just before the runner's own note or an interpreter shutdown notice. A fatal interpreter
  * error anywhere after the totals discards them.
  *
- * Known limits, where printed text is shown as the totals: the header counts wherever it appears, so in a
- * quiet run a test that prints one together with ruled totals, as a `pytester` test does, supplies them;
- * and a test that prints a line of the form being read and then kills the process without a fatal
- * interpreter error is not told apart.
+ * This fallback is used when the workload supplies no usable totals file. A test can supply the totals
+ * by printing a header and ruled totals, as a `pytester` test does, or by printing a matching line
+ * before killing the process without a fatal interpreter error.
  */
 function summaryLine(output) {
   const lines = output
@@ -112,7 +111,8 @@ function missingEvidence(summary) {
  * passed test; such a leg never reads as passed, even when its job did.
  */
 function buildSection({ devices, result, outputDir }) {
-  const log = readLog(logPath(outputDir, devices));
+  const file = logPath(outputDir, devices);
+  const log = readLog(file);
   if (!log?.trim()) {
     return {
       body: `### ${missingHeading(result, legTitle(devices), 'pytest log missing')}\n\nPytest log unavailable. See the workflow run for details.\n\n`,
@@ -120,7 +120,9 @@ function buildSection({ devices, result, outputDir }) {
       lacksEvidence: true,
     };
   }
-  const summary = summaryLine(log);
+  // The workflow revision can report on an older workload that only uploaded the log.
+  const totals = readTextIfPresent(path.join(path.dirname(file), 'pytest-totals.txt'));
+  const summary = totals?.split('\n', 1)[0].trim() || summaryLine(log);
   const missing = missingEvidence(summary);
   const top = missing ? missingHeading(result, legTitle(devices), missing) : heading(result, legTitle(devices));
   const line = summary

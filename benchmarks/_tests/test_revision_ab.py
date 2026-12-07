@@ -394,6 +394,32 @@ def test_parse_arguments_selects_one_gated_preset() -> None:
 
 
 @pytest.mark.parametrize(
+    ("median", "worst", "expected"),
+    [
+        pytest.param(1.0, 1.0, "PASS", id="no-speedup"),
+        pytest.param(1.03, 1.03, "FAIL", id="median-exceeds-guard"),
+        pytest.param(1.0, 1.11, "FAIL", id="slowest-shape-exceeds-guard"),
+    ],
+)
+def test_guard_only_wide_selection_uses_both_guards(median: float, worst: float, expected: str) -> None:
+    """A wide-only run can pass without a speedup while either guard can still fail."""
+    arguments = ab.parse_arguments(
+        [f"--reference={REFERENCE}", f"--candidate={CANDIDATE}", "--presets", "wide", "--gain-presets", "none"]
+    )
+    assert arguments.presets == ("wide",)
+    assert arguments.gain_presets == ()
+
+    comparison = _comparison("wide", median)
+    comparison.candidate[max(comparison.candidate)] = worst
+    report = ab.format_comparison(
+        comparison, arguments.gain_threshold, arguments.guard, arguments.gain_presets, arguments.median_guard
+    )
+    assert report.splitlines()[-1] == (
+        f"{expected}: wide median ratio {median:.3f}, worst ratio {worst:.3f} (needs at most 1.02 and 1.10)"
+    )
+
+
+@pytest.mark.parametrize(
     "presets",
     [
         pytest.param("readme", id="no-fixed-workload"),
@@ -420,6 +446,7 @@ def test_parse_arguments_rejects_presets_that_cannot_reach_a_verdict(
         pytest.param(("--gain-presets=,",), "must name at least one preset", id="only-separators"),
         pytest.param(("--gain-presets=wide,wide",), "names a preset more than once", id="duplicate"),
         pytest.param(("--gain-presets=wide,readme",), "unsupported: readme", id="unknown"),
+        pytest.param(("--gain-presets=none,rfdetr",), "--gain-presets=none must be used alone", id="mixed-none"),
         pytest.param(("--presets=rfdetr", "--gain-presets=wide"), "not in --presets: wide", id="not-run"),
         pytest.param(("--presets=wide",), "not in --presets: rfdetr", id="default-not-run"),
     ],
@@ -427,7 +454,7 @@ def test_parse_arguments_rejects_presets_that_cannot_reach_a_verdict(
 def test_parse_arguments_rejects_invalid_gain_presets(
     selection: tuple[str, ...], message: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Only a nonempty selection of distinct presets in the run can be gated on gains."""
+    """Reject invalid selections of presets that must show a gain."""
     with pytest.raises(SystemExit) as raised:
         ab.parse_arguments([f"--reference={REFERENCE}", f"--candidate={CANDIDATE}", *selection])
     assert raised.value.code == 2
@@ -437,21 +464,24 @@ def test_parse_arguments_rejects_invalid_gain_presets(
 
 
 @pytest.mark.parametrize(
-    ("selection", "suggestion"),
+    ("selection", "suggestions"),
     [
-        pytest.param(("--presets=wide",), "--gain-presets=wide", id="default-gain-preset-not-run"),
-        pytest.param(("--presets=rfdetr", "--gain-presets=wide"), "--gain-presets=rfdetr", id="no-gain-preset-run"),
-        pytest.param(("--presets=rfdetr", "--gain-presets=rfdetr,wide"), "--gain-presets=rfdetr", id="one-not-run"),
+        pytest.param(
+            ("--presets=wide",), ("--gain-presets=wide", "--gain-presets=none"), id="default-gain-preset-not-run"
+        ),
+        pytest.param(("--presets=rfdetr", "--gain-presets=wide"), ("--gain-presets=rfdetr",), id="no-gain-preset-run"),
+        pytest.param(("--presets=rfdetr", "--gain-presets=rfdetr,wide"), ("--gain-presets=rfdetr",), id="one-not-run"),
     ],
 )
 def test_parse_arguments_names_the_gain_presets_to_pass(
-    selection: tuple[str, ...], suggestion: str, capsys: pytest.CaptureFixture[str]
+    selection: tuple[str, ...], suggestions: tuple[str, ...], capsys: pytest.CaptureFixture[str]
 ) -> None:
     """A gain selection outside the run is a usage error that names a selection the run accepts."""
     with pytest.raises(SystemExit) as raised:
         ab.parse_arguments([f"--reference={REFERENCE}", f"--candidate={CANDIDATE}", *selection])
     assert raised.value.code == 2
-    assert f"pass {suggestion}" in capsys.readouterr().err
+    error = capsys.readouterr().err
+    assert all(f"pass {suggestion}" in error for suggestion in suggestions)
 
 
 @pytest.mark.parametrize("option", ["--gain-threshold", "--median-guard", "--guard"])
@@ -1074,6 +1104,9 @@ def test_main_keeps_a_measured_verdict_successful(
             "wide", 0.90, 1.11, "PASS", "FAIL: rfdetr median ratio 0.890, worst ratio 1.110", id="one-slow-rfdetr-shape"
         ),
         pytest.param("rfdetr,wide", 0.90, 1.11, "PASS", "PASS: rfdetr median ratio 0.890 (gain", id="both-gain"),
+        pytest.param(
+            "none", 0.96, 1.11, "PASS", "FAIL: rfdetr median ratio 0.890, worst ratio 1.110", id="both-guard-only"
+        ),
     ],
 )
 def test_main_applies_the_selected_gate_to_each_preset(

@@ -120,6 +120,33 @@ test('buildReport gives each leg its own heading, outcome and summary', () => {
   assert.match(body, /\[Workflow run\]\(https:\/\/run\)$/);
 });
 
+test('buildReport uses the first line of the leg totals file in place of printed totals', () => {
+  const forged = `${HEADER}\n=== 99 passed in 0.01s ===\n`;
+  const outputDir = logs({ 1: forged, 2: PASSED });
+  fs.writeFileSync(path.join(outputDir, 'gpu-pytest-output-1gpu', 'pytest-totals.txt'), '3 passed in 0.25s\n99 passed in 1.00s\n');
+  const body = build({ legResults: { 1: 'success', 2: 'success' }, outputDir });
+  assert.ok(body.includes('### ✅ 1 GPU\n\n**Summary:** `3 passed in 0.25s`\n'));
+  assert.ok(body.includes('### ✅ 2 GPUs\n\n**Summary:** `1 passed in 0.01s`\n'));
+  assert.ok(body.includes(forged));
+});
+
+for (const [name, totals] of [['no', null], ['an empty', '']]) {
+  test(`buildReport reads log totals with ${name} totals file`, () => {
+    const outputDir = logs({ 1: PASSED });
+    if (totals !== null) fs.writeFileSync(path.join(outputDir, 'gpu-pytest-output-1gpu', 'pytest-totals.txt'), totals);
+    const body = build({ legs: [1], legResults: { 1: 'success' }, outputDir });
+    assert.ok(body.includes('### ✅ 1 GPU\n\n**Summary:** `1 passed in 0.01s`\n'));
+  });
+}
+
+test('buildReport flags no test passed when the totals file records only skips', () => {
+  const outputDir = logs({ 1: PASSED });
+  fs.writeFileSync(path.join(outputDir, 'gpu-pytest-output-1gpu', 'pytest-totals.txt'), '2 skipped in 0.25s\n');
+  const body = build({ legs: [1], legResults: { 1: 'success' }, outputDir });
+  assert.match(body, /^## ⚠️ GPU test results/);
+  assert.ok(body.includes('### ⚠️ 1 GPU — no test passed\n\n**Summary:** `2 skipped in 0.25s`\n'));
+});
+
 test('buildReport tells cancelled and skipped legs apart from failed ones', () => {
   const body = build({ legs: [1, 2, 4], jobResult: 'cancelled', legResults: { 1: 'failure', 2: 'cancelled', 4: 'skipped' }, outputDir: logs({}) });
   assert.match(body, /^## 🚫 GPU test results\n\n\*\*Job result:\*\* 🚫 `cancelled`/);
