@@ -80,7 +80,10 @@ jobs:
     - name: Install the CPU validation environment with rfdetr
       run: |
         uv pip install --system "torch==2.8.0" "torchvision==0.23.0" --index-url https://download.pytorch.org/whl/cpu
-        uv pip install --system -e . --group develop --group rfdetr --no-build-isolation
+        # The groups go in first: a build without isolation loads every installed setuptools plugin, and one
+        # from this group fails to import while uv is still installing the rest of its dependencies.
+        uv pip install --system --group develop --group rfdetr
+        uv pip install --system -e . --no-build-isolation
         uv pip check --system
         uv pip list --system
 
