@@ -142,15 +142,23 @@ jobs:
         REF: ${{ github.sha }}
       run: |
         python - <<'PY'
-        import glob, os, zipfile
+        import glob, os, sys, zipfile
+        from email import message_from_string
+        from pathlib import Path
 
+        sys.path.insert(0, ".github/scripts")
+        from readme_absolute_urls import absolutize
+
+        repo, ref = os.environ["REPO"], os.environ["REF"]
         wheel = glob.glob("dist/*.whl")[0]
         with zipfile.ZipFile(wheel) as archive:
             name = next(n for n in archive.namelist() if n.endswith(".dist-info/METADATA"))
-            metadata = archive.read(name).decode()
-        prefix = f"https://raw.githubusercontent.com/{os.environ['REPO']}/{os.environ['REF']}/"
-        assert prefix in metadata, f"no rewritten image link with prefix {prefix} in {wheel}"
-        assert "](docs/" not in metadata and 'src="docs/' not in metadata, "a relative docs link survived"
+            description = message_from_string(archive.read(name).decode("utf-8")).get_payload()
+        prefix = f"https://raw.githubusercontent.com/{repo}/{ref}/"
+        assert prefix in description, f"no rewritten image link with prefix {prefix} in {wheel}"
+        # A second rewrite finds the destinations the parser still sees as relative; code and comments do not count.
+        _, left = absolutize(description, repo, ref, Path.cwd())
+        assert not left, f"relative links survived in {wheel}: {[target for target, _ in left]}"
         PY
 
     - name: Upload distributions
