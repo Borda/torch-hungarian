@@ -120,10 +120,38 @@ jobs:
         version: "0.9.26"
         enable-cache: false
 
+    # The same step as publish-pkg.yml, so a break in the rewriter or its pinned parser shows on a pull
+    # request and not first on a release. The parser pin must match the one in publish-pkg.yml.
+    - name: Make README relative paths absolute
+      env:
+        REPO: ${{ github.repository }}
+        REF: ${{ github.sha }}
+      run: |
+        uv pip install --system "markdown-it-py==4.3.0"
+        python .github/scripts/readme_absolute_urls.py README.md --repo "$REPO" --ref "$REF"
+
     - name: Build distributions
       run: |
         uv pip install --system "build==1.5.0" "setuptools==80.9.0"
         python -m build --no-isolation
+
+    # The long description PyPI renders must hold the rewritten links, not the repository-relative ones.
+    - name: Check the wheel's description links
+      env:
+        REPO: ${{ github.repository }}
+        REF: ${{ github.sha }}
+      run: |
+        python - <<'PY'
+        import glob, os, zipfile
+
+        wheel = glob.glob("dist/*.whl")[0]
+        with zipfile.ZipFile(wheel) as archive:
+            name = next(n for n in archive.namelist() if n.endswith(".dist-info/METADATA"))
+            metadata = archive.read(name).decode()
+        prefix = f"https://raw.githubusercontent.com/{os.environ['REPO']}/{os.environ['REF']}/"
+        assert prefix in metadata, f"no rewritten image link with prefix {prefix} in {wheel}"
+        assert "](docs/" not in metadata and 'src="docs/' not in metadata, "a relative docs link survived"
+        PY
 
     - name: Upload distributions
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
