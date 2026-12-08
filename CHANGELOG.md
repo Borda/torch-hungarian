@@ -30,6 +30,7 @@
 - Remove resolver-failure pull request comments. The failure stays visible in Actions, and the label workflow still attempts cleanup.
 - Remove the reusable GPU test workflow's Python version, test path and pytest argument inputs.
 - Remove `MODAL_GPU_FALLBACKS` and comma-separated `MODAL_GPU` requests. L4 tests keep the built-in A10 and L40S fallbacks.
+- Remove `make validate-cpu` (use `make test`) and the CPU benchmark artifact upload. `make validate-gpu-multi` selects its tests by the `multi_device` marker.
 
 ## v0.3.0 - 2026-12-06
 
