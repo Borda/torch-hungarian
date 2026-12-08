@@ -3,41 +3,24 @@ name: Modal GPU Tests (reusable)
 # Ported from https://github.com/Borda/affordable-GPU-CI
 # The callers live in dispatch_gpu-tests.yml and trigger-gpu-labels.yml. One `gpu-tests-run` leg runs
 # per entry of `nb_devices`: the one-device leg runs the whole suite, and a leg with more devices
-# requests that many GPUs and runs only the multi-device tests, which skip on one GPU: those marked
-# `multi_device`, or, on a revision from before that marker, the two-GPU isolation tests selected by
-# name. The `gpu-tests-report` job comments every leg's log on the pull request when the caller was
-# one, and removes the trigger label.
+# requests that many GPUs and runs only the tests marked `multi_device`. The `gpu-tests-report` job
+# comments every leg's log on the pull request when the caller was one.
 
 on:
   workflow_call:
     inputs:
       ref:
-        description: "Branch or commit SHA to test; its own Modal runner and modal dependency group are used, so it must be 6db5bdd or newer, or the run fails early"
+        description: "Revision to test; uses its .modal/runner.py and modal dependency group"
         required: false
         type: string
         default: ""
       gpu:
-        description: "Modal GPU type only, such as L4 or H100; a device count suffix like L4:2 is rejected, use nb_devices. Compute capability 8.0+ only, so no T4. The L4 request also allows A10 and L40S when the tested revision has the current runner; a revision from before it requests only the named type"
+        description: "Modal GPU type, such as L4 or H100. Set device counts with nb_devices. Requires compute capability 8.0 or newer"
         required: false
         type: string
         default: "L4"
-      python_version:
-        description: "Python version of the Modal container image"
-        required: false
-        type: string
-        default: "3.12"
-      test_path:
-        description: "Path passed to pytest"
-        required: false
-        type: string
-        default: "tests/"
-      pytest_args:
-        description: "Extra pytest arguments"
-        required: false
-        type: string
-        default: "-v"
       nb_devices:
-        description: "JSON list of distinct positive device counts; defaults to [1, 2] when the selected revision has multi-device tests, otherwise [1]"
+        description: "JSON list of distinct positive device counts; defaults to [1, 2]"
         required: false
         type: string
         default: ""
@@ -55,8 +38,6 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       sha: ${{ steps.checkout.outputs.commit }}
-      legs: ${{ steps.devices.outputs.legs }}
-      multi_selector: ${{ steps.devices.outputs.multi_selector }}
     steps:
     # Resolve a moving branch once so both the matrix and the report refer to the same workload revision.
     - id: checkout
@@ -66,27 +47,6 @@ jobs:
         sparse-checkout: tests
         persist-credentials: false
 
-    # The resolver script comes from the workflow revision: the workload can be older than the script.
-    # It goes in its own directory, so the workload checkout stays the one the script searches.
-    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
-      with:
-        ref: ${{ github.workflow_sha }}
-        path: workflow-revision
-        sparse-checkout: .github/scripts
-        persist-credentials: false
-
-    - name: Set up Python
-      uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
-      with:
-        python-version: "3.12"
-
-    - name: Resolve device counts
-      id: devices
-      env:
-        REQUESTED_DEVICES: ${{ inputs.nb_devices }}
-        REQUESTED_GPU: ${{ inputs.gpu }}
-      run: python workflow-revision/.github/scripts/resolve_gpu_test_legs.py
-
   gpu-tests-run:
     needs: gpu-tests-resolve
     # The leg is part of the name, so the names stay unique and the report can read each leg's result.
@@ -95,7 +55,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        nb_devices: ${{ fromJSON(needs.gpu-tests-resolve.outputs.legs) }}
+        nb_devices: ${{ fromJSON(inputs.nb_devices || '[1, 2]') }}
     steps:
     - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
       with:
@@ -106,17 +66,6 @@ jobs:
       uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
       with:
         python-version: "3.12"
-
-    # The revision's own runner and Modal client pin are used, so an older revision may lack them: the
-    # runner arrived before the `modal` dependency group, and both exist from commit 6db5bdd on. Fail
-    # here with the reason instead of in the client install.
-    - name: Check the revision supports the test lane
-      run: |
-        fail() { echo "::error::$1"; exit 1; }
-        [ -f .modal/runner.py ] || [ -f .modal/test_runner.py ] \
-          || fail "this revision has neither .modal/runner.py nor .modal/test_runner.py, so the Modal test lane cannot run it; test 6db5bdd or a newer revision"
-        python -c "import sys, tomllib; sys.exit('modal' not in tomllib.load(open('pyproject.toml', 'rb')).get('dependency-groups', {}))" \
-          || fail "this revision's pyproject.toml has no modal dependency group to install the Modal client from; test 6db5bdd or a newer revision"
 
     # Only the Modal client runs here; the test environment is built inside the
     # Modal image from the pinned develop dependency group.
@@ -139,19 +88,12 @@ jobs:
         MODAL_IMAGE_BUILDER_VERSION: "2025.06"
         MODAL_ENVIRONMENT: develop
         MODAL_GPU: ${{ matrix.nb_devices > 1 && format('{0}:{1}', inputs.gpu, matrix.nb_devices) || inputs.gpu }}
-        MODAL_PYTHON_VERSION: ${{ inputs.python_version }}
-        # Passed through the environment rather than interpolated into the
-        # command line, so workflow inputs cannot inject shell syntax.
-        TEST_PATH: ${{ inputs.test_path }}
         # Only the multi-device tests need the extra GPUs; the one-device leg already ran the rest.
-        PYTEST_ARGS: ${{ matrix.nb_devices > 1 && format('{0} {1}', inputs.pytest_args, needs.gpu-tests-resolve.outputs.multi_selector) || inputs.pytest_args }}
+        PYTEST_ARGS: ${{ matrix.nb_devices > 1 && '-v -m multi_device' || '-v' }}
         MIN_DEVICES: ${{ matrix.nb_devices }}
       run: |
-        # A workload revision from before the runner was renamed still has the old file name.
-        runner=.modal/runner.py
-        [ -f "$runner" ] || runner=.modal/test_runner.py
-        modal run "$runner" \
-          --test-path "$TEST_PATH" \
+        modal run .modal/runner.py \
+          --test-path tests/ \
           --pytest-args "$PYTEST_ARGS" \
           --min-devices "$MIN_DEVICES"
 
@@ -168,7 +110,6 @@ jobs:
 
   gpu-tests-report:
     needs: [gpu-tests-resolve, gpu-tests-run]
-    # Runs when the resolver failed too: the report then says so, and the trigger label is still removed.
     if: always() && github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     permissions:
@@ -197,55 +138,10 @@ jobs:
       uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
       env:
         GPU_JOB_RESULT: ${{ needs.gpu-tests-run.result }}
-        LEGS: ${{ needs.gpu-tests-resolve.outputs.legs }}
+        LEGS: ${{ inputs.nb_devices || '[1, 2]' }}
         # The commit the tests ran on; the run can start well after the label.
         TESTED_SHA: ${{ needs.gpu-tests-resolve.outputs.sha }}
       with:
         script: |
           const { report } = require('./.github/scripts/gpu-test-report.js');
           await report({ github, context, core });
-
-    # Runs whatever happened above, including after a failed resolver or report.
-    - name: Remove the trigger label
-      id: remove-label
-      if: always()
-      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
-      continue-on-error: true
-      with:
-        script: |
-          await github.rest.issues.removeLabel({
-            owner: context.repo.owner,
-            repo: context.repo.repo,
-            issue_number: context.payload.pull_request.number,
-            name: 'run-gpu-tests',
-          });
-
-    # The run job is skipped when the resolver fails, so the shared reporter has no legs to read. This
-    # comment follows the label removal, so it states whether the label is gone instead of predicting it.
-    - name: Comment that the resolver failed
-      if: always() && needs.gpu-tests-resolve.result != 'success'
-      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
-      env:
-        RESOLVE_RESULT: ${{ needs.gpu-tests-resolve.result }}
-        # `outcome` is the removal's own result, before continue-on-error turns a failure into success.
-        LABEL_REMOVAL: ${{ steps.remove-label.outcome }}
-      with:
-        script: |
-          // The outcome markers come from the reporter checkout; the comment still posts without them.
-          let icon = () => '❔';
-          try {
-            ({ icon } = require('./.github/scripts/gpu-benchmark-report.js'));
-          } catch (error) {
-            core.warning(`Could not load the outcome markers: ${error.message}`);
-          }
-          const result = process.env.RESOLVE_RESULT;
-          const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
-          const label = process.env.LABEL_REMOVAL === 'success'
-            ? 'The `run-gpu-tests` label was removed; apply it again to retry.'
-            : 'The `run-gpu-tests` label could not be removed; remove it and apply it again to retry.';
-          await github.rest.issues.createComment({
-            owner: context.repo.owner,
-            repo: context.repo.repo,
-            issue_number: context.payload.pull_request.number,
-            body: `## ${icon(result)} GPU test results\n\n**Job result:** ${icon(result)} \`${result}\` in the resolver job, before any GPU was requested, so no test ran. See the [run log](${runUrl}) for the reason.\n\n${label}`,
-          });

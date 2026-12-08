@@ -3,7 +3,7 @@ BENCHMARK_ARGS ?=
 # Set to 1 to let install-rfdetr run on a platform other than Linux.
 RFDETR_ANY_PLATFORM ?=
 
-.PHONY: help install install-legacy install-dev install-rfdetr check-rfdetr test test-rfdetr benchmark benchmark-evidence benchmark-rfdetr benchmark-wide benchmark-readme validate validate-cpu validate-gpu validate-gpu-multi clean
+.PHONY: help install install-legacy install-dev install-rfdetr check-rfdetr test test-rfdetr benchmark validate validate-gpu validate-gpu-multi clean
 
 help:
 	@echo "install      editable pure-source install"
@@ -14,12 +14,8 @@ help:
 	@echo "             Linux only unless RFDETR_ANY_PLATFORM=1 is set"
 	@echo "test         run the unit tests (tests/unittests)"
 	@echo "test-rfdetr  run the RF-DETR integration tests; fails if rfdetr is missing"
-	@echo "benchmark    run SciPy and available GPU benchmark comparisons"
-	@echo "benchmark-evidence record paired Triton validation, memory, and isolated cold evidence"
-	@echo "benchmark-rfdetr RF-DETR training shapes, with validation-off solver time"
-	@echo "benchmark-wide wide and square shapes, with validation-off solver time"
-	@echo "benchmark-readme the batch-208 shapes of the README performance table, five process rounds"
-	@echo "validate-cpu install-dev and test - runs anywhere"
+	@echo "benchmark    run SciPy and available GPU benchmark comparisons;"
+	@echo "             BENCHMARK_ARGS=\"--preset rfdetr\" selects a workload (rfdetr, wide, readme)"
 	@echo "validate-gpu GPU test and metadata lane - skips cleanly without a CUDA device"
 	@echo "validate-gpu-multi two-GPU compiled Triton acceptance - fails unless two eligible GPUs are visible"
 	@echo "validate     correctness tests once, with GPU metadata when available"
@@ -80,36 +76,17 @@ test-rfdetr: check-rfdetr
 # A current package must run Triton on every row the public call sends to the GPU.
 # Batches it deliberately solves with SciPy on the host, such as a single problem,
 # are recorded as scipy_host_routed, which the triton expectation accepts.
+# The version probe runs outside the checkout, so no package metadata in the working tree can answer it.
 benchmark:
 	@set -e; \
-	benchmark_dir=$$(mktemp -d); \
-	trap 'rm -rf "$$benchmark_dir"' EXIT; \
-	cp benchmarks/benchmark.py "$$benchmark_dir/benchmark.py"; \
-	package_version=$$(cd "$$benchmark_dir" && $(PYTHON) -c "import importlib.metadata as m; installed = {d.metadata['Name']: d.version for d in m.distributions()}; print(installed.get('torch-hungarian') or installed.get('torch-linear-assignment') or '')"); \
+	probe_dir=$$(mktemp -d); \
+	trap 'rm -rf "$$probe_dir"' EXIT; \
+	package_version=$$(cd "$$probe_dir" && $(PYTHON) -c "import importlib.metadata as m; installed = {d.metadata['Name']: d.version for d in m.distributions()}; print(installed.get('torch-hungarian') or installed.get('torch-linear-assignment') or '')"); \
 	if [ "$$package_version" = "0.0.6" ]; then expected_implementation=legacy_cuda; else expected_implementation=triton; fi; \
-	TLA_BENCHMARK_SOURCE_PATH="$(CURDIR)/benchmarks/benchmark.py" \
-	TLA_BENCHMARK_GIT_REVISION="$$(git rev-parse HEAD)" \
-	env -u CUDA_LAUNCH_BLOCKING $(PYTHON) "$$benchmark_dir/benchmark.py" \
+	env -u CUDA_LAUNCH_BLOCKING $(PYTHON) benchmarks/benchmark.py \
 		--expect-package-version "$$package_version" \
 		--expect-implementation "$$expected_implementation" \
 		$(BENCHMARK_ARGS)
-
-benchmark-evidence:
-	$(MAKE) benchmark BENCHMARK_ARGS="--backends scipy,triton --workers 300 --tasks 100,300,600 --batches 208 --dtypes float32 --validation-modes off,nonfinite_only,infeasibility_flag_only,full --process-rounds 5 --backend-order alternate --warmup 3 --repetitions 30 --expect-implementation triton $(BENCHMARK_ARGS)"
-
-# Recorded baselines for kernel changes: the public call, the private Triton
-# backend with and without validation, and CUDA-event solver time per row.
-benchmark-rfdetr:
-	$(MAKE) benchmark BENCHMARK_ARGS="--preset rfdetr --backends scipy,public_cuda,triton --dtypes float32 $(BENCHMARK_ARGS)"
-
-benchmark-wide:
-	$(MAKE) benchmark BENCHMARK_ARGS="--preset wide --backends scipy,public_cuda,triton --dtypes float32 $(BENCHMARK_ARGS)"
-
-# Keep the rounds, warmup and repetitions in step with _PRESET_DEFAULT_ARGS in .modal/runner.py.
-benchmark-readme:
-	$(MAKE) benchmark BENCHMARK_ARGS="--preset readme --backends scipy,public_cuda,triton --dtypes float32 --process-rounds 5 --warmup 3 --repetitions 30 $(BENCHMARK_ARGS)"
-
-validate-cpu: test
 
 # Reports the device it validated against, so benchmark numbers pasted into a PR
 # carry their hardware. Exits 0 with a notice when no CUDA device is visible.
@@ -130,12 +107,10 @@ validate-gpu-multi: install-dev
 	@set -e; \
 	$(PYTHON) -c "import importlib, importlib.metadata as m, importlib.util as u, platform, re, sys, torch; triton = m.version('triton') if u.find_spec('triton') else 'unavailable'; print('Python:', sys.version.replace(chr(10), ' ')); print(f'Platform: {platform.platform()}'); print(f'Torch: {torch.__version__}'); print(f'Torch CUDA: {torch.version.cuda}'); print(f'Triton: {triton}'); print(f'CUDA available: {torch.cuda.is_available()}'); print(f'CUDA device count: {torch.cuda.device_count()}'); [print(f'GPU {index}: name={torch.cuda.get_device_properties(index).name} | compute_capability={torch.cuda.get_device_capability(index)[0]}.{torch.cuda.get_device_capability(index)[1]} | total_memory_bytes={torch.cuda.get_device_properties(index).total_memory} | multiprocessors={torch.cuda.get_device_properties(index).multi_processor_count}') for index in range(torch.cuda.device_count())]; version = re.match(r'(\\d+)\\.(\\d+)', torch.__version__); eligible = [index for index in range(torch.cuda.device_count()) if torch.cuda.get_device_capability(index) >= (8, 0)]; valid = sys.platform == 'linux' and torch.cuda.is_available() and torch.version.cuda is not None and version is not None and tuple(map(int, version.groups())) >= (2, 4) and u.find_spec('triton') is not None and len(eligible) >= 2; sys.exit(0 if valid else 'validate-gpu-multi requires Linux, CUDA-enabled PyTorch 2.4+, Triton, and at least two visible GPUs with compute capability >= 8.0')"; \
 	if command -v nvidia-smi >/dev/null 2>&1; then nvidia-smi; else echo "nvidia-smi: unavailable"; fi; \
-	$(PYTHON) -m pytest -v \
-		tests/unittests/test_triton.py::test_batch_linear_assignment_compiled_isolates_two_cuda_devices \
-		tests/unittests/test_triton.py::test_public_cuda_solve_runs_on_the_cost_device_without_a_device_context
+	$(PYTHON) -m pytest -v -m multi_device tests/unittests
 
 validate: export CUDA_LAUNCH_BLOCKING := 1
-validate: validate-cpu validate-gpu
+validate: test validate-gpu
 
 clean:
 	rm -rf build/ dist/ *.egg-info .pytest_cache

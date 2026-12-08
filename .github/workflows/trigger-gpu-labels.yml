@@ -8,7 +8,7 @@ name: Modal GPU (label-triggered)
 #
 # One label event starts one run, which the run name labels with the label. GitHub cannot filter
 # the trigger by label name and a job cannot pick its reusable workflow from an expression, so each
-# lane job carries an `if:` on the label: `gpu-tests` calls the test workflow and `gpu-benchmarks`
+# lane job carries an `if:` on the label: `run-gpu-tests` calls the test workflow and `run-gpu-benchmarks`
 # the benchmark workflow, and each reports on its own. The lane job the label did not select is
 # skipped, and any other label skips both. Job names are unique across the workflows.
 
@@ -43,3 +43,23 @@ jobs:
       pull-requests: write
     uses: ./.github/workflows/_modal-gpu-benchmarks.yml
     secrets: inherit
+
+  remove-trigger-label:
+    needs: [gpu-tests-label, gpu-benchmarks-label]
+    # Wait for the selected lane's report, including when the report or resolver fails.
+    if: always() && contains(fromJSON('["run-gpu-tests", "run-gpu-benchmarks"]'), github.event.label.name)
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+    - name: Remove the trigger label
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
+      continue-on-error: true
+      with:
+        script: |
+          await github.rest.issues.removeLabel({
+            owner: context.repo.owner,
+            repo: context.repo.repo,
+            issue_number: context.payload.pull_request.number,
+            name: context.payload.label.name,
+          });

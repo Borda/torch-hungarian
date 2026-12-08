@@ -5,18 +5,32 @@
 ### Changed
 
 - Write the backend name of an unmeasured GPU benchmark record as a code span in the pull request comment and the run summary, so a name such as `_foo_` is not rendered as italics.
-- Fail the same-session A/B benchmark when a pass reports a case count that differs from the count probed before it ran, instead of trusting the progress display.
-- Take the totals in the GPU test comment from pytest's JUnit report. The Modal runner writes them to `test-outputs/pytest-totals.txt`, the test workflow uploads that file with the log, and the comment prefers it to the totals line it would read from the log text, which a test could print. A workload that writes no file keeps the log fallback.
+- Accept same-session A/B references from v0.3.0 on only, print a pass header in place of the running case count, and print verdict ratios and limits with four decimals.
+- Take the totals in the GPU test comment only from pytest's JUnit report. The Modal runner writes them to `test-outputs/pytest-totals.txt` and the test workflow uploads that file with the log. A leg without the file is reported as a warning instead of reading a totals line from the log text, which a test could print.
 - Set `xfail_strict = true`, so a test marked `xfail` that passes fails the run instead of counting as a pass in the Modal test lane.
-- Keep a directly invoked Modal benchmark function to one device: the benchmark GPU request drops any device count, so `MODAL_GPU=L4:2` can no longer reach `modal run .modal/runner.py::run_benchmark` with two devices.
-- Read README link destinations in `.github/scripts/readme_absolute_urls.py` from a CommonMark parse (`markdown-it-py`, pinned in `publish-pkg.yml` and the `develop` group) instead of a hand-written model. A destination written with an HTML entity or in other forms the old script mis-read is now handled, and code, comments and prose are never read as links.
-- Bound the backtick delimiters of a diagnostic in the GPU benchmark report (runs longer than 16 are shortened), show a record with a blank status as `unknown`, and indent a multi-line diagnostic only at real line breaks, which keeps U+2028, U+2029 and U+0085 intact.
+- Use one device without fallbacks for all Modal benchmarks. A `MODAL_GPU` count suffix is ignored for benchmarks.
+- Offer a fixed list of GPU choices on test dispatch. The default runs the full suite on one GPU and the `multi_device` tests on two.
+- Rewrite relative README `src`/`href` values and inline links at build time with a short regular expression instead of a Markdown parser.
+- Write one GPU benchmark report for both the run summary and the pull request comment, with up to 20 unmeasured records per preset and the full records in the preset's artifact. Backticks in captured text are replaced, and a record with a blank status shows as `unknown`.
 
 ### Added
 
 - Add `--call indices` to the same-session A/B benchmark to compare `batch_linear_assignment_indices` across revisions with full validation or `--validate off`.
 - Add `--gain-presets=none` to the same-session A/B benchmark, so a preset can be run guard-only: no preset must show a gain and each is checked against the median and slowest-shape guards.
 - Add a pre-commit hook that fails when the README Colab cell pinning `--expect-package-version` for the Triton implementation differs from `__version__`.
+
+### Removed
+
+- Remove the benchmark options `--seed`, `--backend-order`, `--workers`, `--tasks`, `--batches`, `--cold-cache` and `--count-cases`, and the `scipy_fallback` value of `--expect-implementation`.
+- Remove `make benchmark-evidence`, `benchmark-rfdetr`, `benchmark-wide` and `benchmark-readme`. Pass the preset to `make benchmark` through `BENCHMARK_ARGS` instead.
+- Remove the `nonfinite_only` and `infeasibility_flag_only` validation modes from the benchmark and the private Triton backend.
+- Drop memory, exclusion, validation-overhead and speedup fields from benchmark JSONL records, and objective values and the first mismatch from parity diagnostics.
+- Remove the count of commits the pull request head is ahead of the tested commit from the GPU reports, which still link the tested commit.
+- Remove hosted GPU compatibility checks and shims for old revisions. GPU lanes use the selected revision's `.modal/runner.py`.
+- Remove resolver-failure pull request comments. The failure stays visible in Actions, and the label workflow still attempts cleanup.
+- Remove the reusable GPU test workflow's Python version, test path and pytest argument inputs.
+- Remove `MODAL_GPU_FALLBACKS` and comma-separated `MODAL_GPU` requests. L4 tests keep the built-in A10 and L40S fallbacks.
+- Remove `make validate-cpu` (use `make test`) and the CPU benchmark artifact upload. `make validate-gpu-multi` selects its tests by the `multi_device` marker.
 
 ## v0.3.0 - 2026-12-06
 

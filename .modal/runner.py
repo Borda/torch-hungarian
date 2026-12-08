@@ -1,50 +1,9 @@
-"""Run the GPU test lane on Modal's serverless NVIDIA hardware.
+"""Run the GPU tests and benchmarks on Modal's NVIDIA hardware.
 
-Ported from https://github.com/Borda/affordable-GPU-CI and adapted to this
-project: the reproducible ``develop`` dependency group replaces the upstream
-``tests`` group, the container starts from a slim Debian image instead of the
-NGC PyTorch image because the pinned PyPI PyTorch wheel already carries CUDA,
-and the run is fail-closed on GPU eligibility.
-
-The fail-closed gate matters more here than anywhere else in the suite: every
-compiled-backend test in ``tests/unittests/test_triton.py`` skips itself when the host is
-ineligible, so a run on an unsupported GPU would report success while proving
-nothing about the Triton kernels. The gate refuses the run instead. For the same
-reason a test run also fails when pytest exits cleanly but no selected test passed,
-for example when every selected test skips; the count comes from pytest's JUnit XML report.
-
-Usage:
-    modal run .modal/runner.py
-    modal run .modal/runner.py --test-path tests/unittests/test_triton.py
-    modal run .modal/runner.py --test-path tests/integrations/
-    modal run .modal/runner.py --pytest-args "-v -k compiled"
-    MODAL_GPU=L4:2 modal run .modal/runner.py --min-devices 2
-    modal run .modal/runner.py --benchmark-preset rfdetr
-    modal run .modal/runner.py --benchmark-preset wide --benchmark-args "--process-rounds 5"
-    modal run .modal/runner.py --benchmark-preset ab --ab-reference <40-character commit>
-
-The ``ab`` preset compares the checked-out commit with the reference commit in one container, with a
-repeat of the reference for drift; see ``benchmarks/revision_ab.py``.
-
-The default ``tests/`` path runs both ``tests/unittests`` and
-``tests/integrations``. The image installs the ``rfdetr`` dependency group, so
-the RF-DETR integration tests run on this lane instead of skipping. Benchmark presets write
-their JSONL records to ``test-outputs/benchmark-<preset>.jsonl``.
-
-Environment Variables:
-    MODAL_GPU: GPU request passed to Modal, such as ``L4`` (the default),
-        ``A100``, or ``L4:2`` for two devices. Compute capability 8.0 or newer
-        is required, so ``T4`` (``sm_75``) is rejected by the gate rather than
-        silently skipped. The test lane accepts a comma-separated list of types
-        and a device count; a benchmark preset refuses a list and a count above
-        one, because its timings are only comparable on one type and it measures
-        one device, and labels its results with the device it actually ran on.
-    MODAL_GPU_FALLBACKS: Comma-separated types Modal may use instead when the
-        test lane asks for ``L4``; defaults to ``A10,L40S`` then and to none
-        for any other ``MODAL_GPU``. An empty value turns them off. The
-        benchmark lane never uses fallbacks, because timings are only
-        comparable on one type.
-    MODAL_PYTHON_VERSION: Python version of the container image.
+Ported from https://github.com/Borda/affordable-GPU-CI.
+Run with ``modal run .modal/runner.py``. See ``.modal/README.md`` for usage.
+The runner saves logs and benchmark records in ``test-outputs/`` for CI and local use.
+An ineligible GPU fails the run, as does a pytest run with no passing test.
 """
 
 import json
@@ -62,47 +21,12 @@ import modal
 #: Modal application name; stable so runs group together in the Modal dashboard.
 APP_NAME = "torch-hungarian-gpu-tests"
 
-
-def _gpu_types(request: str) -> list[str]:
-    """Split a ``MODAL_GPU`` request into the GPU types it names, in order.
-
-    Raises:
-        ValueError: The request names no type.
-    """
-    types = [item.strip() for item in request.split(",") if item.strip()]
-    if not types:
-        raise ValueError(f"MODAL_GPU names no GPU type: {request!r}")
-    return types
-
-
-def _gpu_request(primary: str, fallbacks: str = "") -> str | list[str]:
-    """Build Modal's ``gpu`` argument from a primary request and optional fallback types.
-
-    A comma-separated ``primary`` is already a list. A device count on the first type, as in
-    ``L4:2``, is copied to each fallback so a fallback never offers fewer devices.
-    """
-    types = _gpu_types(primary)
-    count = types[0].partition(":")[2]
-    for fallback in (item.strip() for item in fallbacks.split(",") if item.strip()):
-        candidate = f"{fallback}:{count}" if count and ":" not in fallback else fallback
-        if candidate.upper() not in {item.upper() for item in types}:
-            types.append(candidate)
-    return types if len(types) > 1 else types[0]
-
-
-_PRIMARY_GPU = os.environ.get("MODAL_GPU") or "L4"
-
-#: Fallback types tried after an ``L4`` request: A10 and L40S are also compute capability 8.0 or
-#: newer, so any of them can run the suite. Any other primary type gets no fallback unless
-#: ``MODAL_GPU_FALLBACKS`` names some; an empty value turns them off.
-_DEFAULT_FALLBACKS = "A10,L40S" if _PRIMARY_GPU.split(":")[0].strip().upper() == "L4" else ""
-
-#: GPU request for the tests: ``MODAL_GPU`` (default ``L4``) first, then its fallbacks.
-TEST_GPU = _gpu_request(_PRIMARY_GPU, os.environ.get("MODAL_GPU_FALLBACKS", _DEFAULT_FALLBACKS))
-
-#: Benchmarks request one device of the first type, even when invoked directly. The local entrypoint
-#: refuses lists and counts above one because benchmarks measure one device and timings depend on its type.
-BENCHMARK_GPU = _gpu_types(_PRIMARY_GPU)[0].partition(":")[0].strip()
+_PRIMARY_GPU = (os.environ.get("MODAL_GPU") or "L4").strip()
+_GPU_TYPE, _COLON, _COUNT = _PRIMARY_GPU.partition(":")
+# Benchmarks time one device. The L4 test fallbacks keep the requested device count.
+BENCHMARK_GPU = _GPU_TYPE.strip()
+_SUFFIX = _COLON + _COUNT
+TEST_GPU = [_PRIMARY_GPU, f"A10{_SUFFIX}", f"L40S{_SUFFIX}"] if BENCHMARK_GPU.upper() == "L4" else _PRIMARY_GPU
 
 #: Python version of the container image.
 PYTHON_VERSION = os.environ.get("MODAL_PYTHON_VERSION", "3.12")
@@ -141,7 +65,7 @@ BENCHMARK_PRESETS = ("rfdetr", "wide", "readme")
 
 #: Arguments a preset always runs with, placed before the caller's tuning so the caller can still
 #: override them. ``readme`` measures the README workloads in five fresh-process rounds with
-#: three warmup calls and thirty timed repetitions, the same as ``make benchmark-readme``.
+#: three warmup calls and thirty timed repetitions.
 _PRESET_DEFAULT_ARGS: dict[str, tuple[str, ...]] = {
     "readme": ("--process-rounds", "5", "--warmup", "3", "--repetitions", "30"),
 }
@@ -167,19 +91,9 @@ _AB_ALLOWED_ARGUMENTS = {
 
 _SEPARATOR = "=" * 80
 
-#: Run outside the checkout, so only the installed package can satisfy the import.
-_CHECKOUT_IMPORT_CHECK = (
-    "from pathlib import Path; import rfdetr.models.matcher, rfdetr.models._assignment; "
-    "import torch_linear_assignment as package; "
-    f"origin = Path(package.__file__).resolve(); checkout = Path({REMOTE_PROJECT_DIR!r}).resolve(); "
-    "expected = checkout / 'src/torch_linear_assignment/__init__.py'; "
-    "assert origin == expected, f'torch_linear_assignment is not imported from the checkout: {origin}'; "
-    "print(f'torch_linear_assignment imported from {origin}')"
-)
-
 image = (
     modal.Image.debian_slim(python_version=PYTHON_VERSION)
-    .apt_install("git")
+    .apt_install("git", "make")
     .pip_install("uv")
     # The dependency layer comes first and sees only pyproject.toml, so Modal reuses it until a
     # dependency pin changes; a source change only rebuilds the small layers after it. copy=True
@@ -209,12 +123,8 @@ image = (
         ],
     )
     # Installing the checkout last replaces any released torch-hungarian that an rfdetr dependency
-    # pulled in. The check fails the image build unless the package is imported from the checkout,
-    # so no rfdetr dependency can turn those tests into a no-op.
-    .run_commands(
-        "uv pip install --system -e .",
-        f"cd /tmp && python -c {shlex.quote(_CHECKOUT_IMPORT_CHECK)}",
-    )
+    # pulled in. The check verifies the imports, the checkout origin and the RF-DETR version.
+    .run_commands("uv pip install --system -e .", "make check-rfdetr PYTHON=python")
 )
 
 app = modal.App(APP_NAME, image=image)
@@ -388,34 +298,31 @@ def _run_pytest(test_path: str, pytest_args: str) -> tuple[int, str]:
     return process.returncode, "".join(collected)
 
 
-@app.function(gpu=TEST_GPU, timeout=RUN_TIMEOUT_SECONDS)
-def run_tests(test_path: str = "tests/", pytest_args: str = "-v", min_devices: int = 1) -> RunResult:
-    """Run the test suite on a Modal GPU, refusing an ineligible host.
-
-    Args:
-        test_path: Path handed to pytest.
-        pytest_args: Extra pytest arguments.
-        min_devices: How many eligible CUDA devices the run requires.
-
-    Returns:
-        The exit code, the success flag, the captured output, the devices the run
-        used, the totals when pytest left a readable JUnit report, the gate failure
-        reason when the host was rejected, and the failure reason when pytest exited
-        cleanly but no test passed, which also sets
-        :data:`NO_TEST_PASSED_RETURNCODE`.
-
-    Examples:
-        >>> # Invoked remotely by the local entrypoint:
-        >>> # modal run .modal/runner.py --test-path tests/
-    """
+def _prepare_run(min_devices: int, *, benchmark: bool = False) -> tuple[str, RunResult | None]:
+    """Describe the remote host and return a failed result if it is ineligible."""
     os.chdir(REMOTE_PROJECT_DIR)
     _describe_environment()
     device = _device_label()
-
     gate_failure = _gpu_gate_failure(min_devices)
-    if gate_failure is not None:
-        print(f"{_SEPARATOR}\nGPU GATE FAILED: {gate_failure}\n{_SEPARATOR}")
-        return {"returncode": 1, "success": False, "gate_failure": gate_failure, "pytest_output": "", "device": device}
+    if gate_failure is None:
+        return device, None
+    print(f"{_SEPARATOR}\nGPU GATE FAILED: {gate_failure}\n{_SEPARATOR}")
+    output = json.dumps({"status": "gpu_ineligible", "details": [gate_failure]}) + "\n" if benchmark else ""
+    return device, {
+        "returncode": 1,
+        "success": False,
+        "gate_failure": gate_failure,
+        "pytest_output": output,
+        "device": device,
+    }
+
+
+@app.function(gpu=TEST_GPU, timeout=RUN_TIMEOUT_SECONDS)
+def run_tests(test_path: str = "tests/", pytest_args: str = "-v", min_devices: int = 1) -> RunResult:
+    """Run pytest on an eligible GPU and fail if no test passed."""
+    device, failure_result = _prepare_run(min_devices)
+    if failure_result is not None:
+        return failure_result
 
     returncode, output = _run_pytest(test_path, pytest_args)
     totals, failure = _junit_report_summary(Path(REMOTE_PROJECT_DIR) / JUNIT_REPORT_PATH)
@@ -434,61 +341,51 @@ def run_tests(test_path: str = "tests/", pytest_args: str = "-v", min_devices: i
     return result
 
 
+def _run_benchmark_command(
+    command: list[str],
+    output: Path,
+    device: str,
+    *,
+    environment: dict[str, str] | None = None,
+    summary_path: Path | None = None,
+) -> RunResult:
+    """Run the benchmark driver and collect its records and table, even on failure."""
+    print(f"{_SEPARATOR}\nRUNNING: {' '.join(command)}\n{_SEPARATOR}")
+    # Capture only stdout: it carries the results table, while the progress bar stays on stderr.
+    process = subprocess.run(
+        command, cwd=REMOTE_PROJECT_DIR, env=environment, check=False, stdout=subprocess.PIPE, text=True
+    )
+    print(process.stdout, end="")
+    records = output.read_text() if output.exists() else ""
+    summary = summary_path.read_text() if summary_path is not None and summary_path.exists() else process.stdout
+    print(f"{_SEPARATOR}\nEXIT CODE: {process.returncode}\n{_SEPARATOR}")
+    return {
+        "returncode": process.returncode,
+        # A nonzero exit or empty records file means the run did not leave evidence of a complete measurement.
+        "success": process.returncode == 0 and bool(records.strip()),
+        "pytest_output": records,
+        "summary": summary,
+        "device": device,
+    }
+
+
 @app.function(gpu=BENCHMARK_GPU, timeout=RUN_TIMEOUT_SECONDS)
 def run_benchmark(preset: str, benchmark_args: str = "", git_revision: str = "") -> RunResult:
-    """Run one benchmark preset on a Modal GPU and return its JSONL records.
-
-    The benchmark compares SciPy, the public call and the private Triton backend
-    (all four validation modes, which the validation-overhead gate requires) in
-    fresh processes, and fails closed on any
-    parity mismatch or incomplete case, so a zero return code is the evidence.
-
-    Args:
-        preset: One of :data:`BENCHMARK_PRESETS`.
-        benchmark_args: Extra benchmark arguments, parsed with shell quoting rules.
-        git_revision: Revision of the local checkout, recorded as provenance
-            because the image carries no ``.git`` directory.
-
-    Returns:
-        The exit code, the success flag, the JSONL text as ``pytest_output``, the
-        printed results table as ``summary``, the devices the run used, and the
-        gate failure reason when the host was rejected.
-
-    Examples:
-        >>> # modal run .modal/runner.py --benchmark-preset rfdetr
-    """
-    os.chdir(REMOTE_PROJECT_DIR)
-    _describe_environment()
-    device = _device_label()
-
-    gate_failure = _gpu_gate_failure(1)
-    if gate_failure is not None:
-        print(f"{_SEPARATOR}\nGPU GATE FAILED: {gate_failure}\n{_SEPARATOR}")
-        record = json.dumps({"status": "gpu_ineligible", "details": [gate_failure]}) + "\n"
-        return {
-            "returncode": 1,
-            "success": False,
-            "gate_failure": gate_failure,
-            "pytest_output": record,
-            "device": device,
-        }
+    """Measure one preset in fresh processes and return its records and results table."""
+    device, failure_result = _prepare_run(1, benchmark=True)
+    if failure_result is not None:
+        return failure_result
 
     output = Path(REMOTE_PROJECT_DIR) / BENCHMARK_OUTPUT_DIR / f"benchmark-{preset}.jsonl"
     output.parent.mkdir(parents=True, exist_ok=True)
     extra_args = shlex.split(benchmark_args)
-    allowed = {"--process-rounds", "--warmup", "--repetitions", "--worker-timeout-seconds", "--cold-cache"}
+    allowed = {"--process-rounds", "--warmup", "--repetitions", "--worker-timeout-seconds"}
     if any(arg.split("=", 1)[0] not in allowed for arg in extra_args if arg.startswith("--")):
-        raise ValueError("benchmark arguments may only tune rounds, warmup, repetitions, timeout, and cold-cache state")
+        raise ValueError("benchmark arguments may only tune rounds, warmup, repetitions, and timeout")
     output.unlink(missing_ok=True)
-    # A workload revision up to the release 0.1.0 keeps the script under tests/, so a dispatch of one still runs.
-    script = (
-        "benchmarks/benchmark.py"
-        if (Path(REMOTE_PROJECT_DIR) / "benchmarks/benchmark.py").is_file()
-        else "tests/benchmark.py"
-    )
     command = [
         sys.executable,
-        script,
+        "benchmarks/benchmark.py",
         "--preset",
         preset,
         "--backends",
@@ -502,73 +399,26 @@ def run_benchmark(preset: str, benchmark_args: str = "", git_revision: str = "")
         *_PRESET_DEFAULT_ARGS.get(preset, ()),
         *extra_args,
     ]
-    print(f"{_SEPARATOR}\nRUNNING: {' '.join(command)}\n{_SEPARATOR}")
     environment = {**os.environ, "TLA_BENCHMARK_GIT_REVISION": git_revision} if git_revision else None
-    # Capture only stdout: it carries the results table, while the progress bar stays on stderr.
-    process = subprocess.run(
-        command, cwd=REMOTE_PROJECT_DIR, env=environment, check=False, stdout=subprocess.PIPE, text=True
-    )
-    print(process.stdout, end="")
-    records = output.read_text() if output.exists() else ""
-    print(f"{_SEPARATOR}\nEXIT CODE: {process.returncode}\n{_SEPARATOR}")
-    return {
-        "returncode": process.returncode,
-        # Fail closed: without --allow-incomplete a zero exit always wrote records, so an empty
-        # file means the run left no evidence, and a clean skip cannot pass for a measured run.
-        "success": process.returncode == 0 and bool(records.strip()),
-        "pytest_output": records,
-        "summary": process.stdout,
-        "device": device,
-    }
+    return _run_benchmark_command(command, output, device, environment=environment)
 
 
 @app.function(gpu=BENCHMARK_GPU, timeout=AB_TIMEOUT_SECONDS)
 def run_revision_ab(reference: str, candidate: str, benchmark_args: str = "") -> RunResult:
-    """Compare ``candidate`` with ``reference`` on one Modal GPU, in one container, with a drift repeat.
-
-    Both revisions are cloned and run one after another by ``benchmarks/revision_ab.py``, so the ratios are a
-    same-session comparison. It fails closed: a record that is not an exact, isolated measurement of its
-    revision stops the run, and so does an INCOMPLETE verdict, which the script reports with a nonzero exit
-    code after writing its tables. A FAIL verdict is a measured result and keeps the run successful.
-
-    Args:
-        reference: Full 40-character commit to compare against.
-        candidate: Full 40-character commit under test.
-        benchmark_args: Comparison options ``--process-rounds``, ``--gain-threshold``, ``--gain-presets``,
-            ``--guard``, ``--median-guard``, ``--extra-candidates``, ``--presets``, ``--call`` (``assignment``
-            or ``indices``), and ``--validate`` (``full`` or, for ``indices`` only, ``off``).
-
-    Returns:
-        The exit code, the success flag, every record as JSONL in ``pytest_output``, the ratio tables and
-        verdicts as ``summary``, the devices the run used, and the gate failure reason when the host was
-        rejected.
-
-    Examples:
-        >>> # modal run .modal/runner.py --benchmark-preset ab --ab-reference <commit>
-    """
-    os.chdir(REMOTE_PROJECT_DIR)
-    _describe_environment()
-    device = _device_label()
-
-    gate_failure = _gpu_gate_failure(1)
-    if gate_failure is not None:
-        print(f"{_SEPARATOR}\nGPU GATE FAILED: {gate_failure}\n{_SEPARATOR}")
-        record = json.dumps({"status": "gpu_ineligible", "details": [gate_failure]}) + "\n"
-        return {
-            "returncode": 1,
-            "success": False,
-            "gate_failure": gate_failure,
-            "pytest_output": record,
-            "device": device,
-        }
+    """Compare two revisions on one GPU with a reference repeat to measure drift."""
+    device, failure_result = _prepare_run(1, benchmark=True)
+    if failure_result is not None:
+        return failure_result
 
     extra_args = shlex.split(benchmark_args)
     if any(arg.split("=", 1)[0] not in _AB_ALLOWED_ARGUMENTS for arg in extra_args if arg.startswith("--")):
         raise ValueError(f"comparison arguments may only be {', '.join(sorted(_AB_ALLOWED_ARGUMENTS))}")
     output_dir = Path(REMOTE_PROJECT_DIR) / BENCHMARK_OUTPUT_DIR
     output_dir.mkdir(parents=True, exist_ok=True)
-    for stale in ("benchmark-ab.jsonl", "benchmark-ab.txt"):
-        (output_dir / stale).unlink(missing_ok=True)
+    output = output_dir / "benchmark-ab.jsonl"
+    summary_path = output.with_suffix(".txt")
+    output.unlink(missing_ok=True)
+    summary_path.unlink(missing_ok=True)
     command = [
         sys.executable,
         "benchmarks/revision_ab.py",
@@ -577,42 +427,7 @@ def run_revision_ab(reference: str, candidate: str, benchmark_args: str = "") ->
         f"--output-dir={output_dir}",
         *extra_args,
     ]
-    print(f"{_SEPARATOR}\nRUNNING: {' '.join(command)}\n{_SEPARATOR}")
-    process = subprocess.run(command, cwd=REMOTE_PROJECT_DIR, check=False, stdout=subprocess.PIPE, text=True)
-    print(process.stdout, end="")
-    records_path, summary_path = output_dir / "benchmark-ab.jsonl", output_dir / "benchmark-ab.txt"
-    records = records_path.read_text() if records_path.exists() else ""
-    summary = summary_path.read_text() if summary_path.exists() else process.stdout
-    print(f"{_SEPARATOR}\nEXIT CODE: {process.returncode}\n{_SEPARATOR}")
-    return {
-        "returncode": process.returncode,
-        # Fail closed, as for one preset: an empty record file means the run left no evidence, and a
-        # nonzero code covers invalid evidence, a failed pass and an INCOMPLETE verdict alike.
-        "success": process.returncode == 0 and bool(records.strip()),
-        "pytest_output": records,
-        "summary": summary,
-        "device": device,
-    }
-
-
-def _require_single_benchmark_gpu() -> None:
-    """Refuse a benchmark unless ``MODAL_GPU`` names one type and at most one device of it.
-
-    Modal could run a list of types on any of them. A benchmark times only the current CUDA device, so a
-    device count above one, as in ``L4:2``, would only add idle GPUs and list them in the saved heading.
-    """
-    types = _gpu_types(_PRIMARY_GPU)
-    if len(types) > 1:
-        sys.exit(
-            f"MODAL_GPU={_PRIMARY_GPU!r} names {len(types)} GPU types, but a benchmark needs exactly one because "
-            "timings are only comparable on one type; set MODAL_GPU to a single type such as L4"
-        )
-    gpu_type, _, count = types[0].partition(":")
-    if count.strip() not in ("", "1"):
-        sys.exit(
-            f"MODAL_GPU={_PRIMARY_GPU!r} requests {count.strip()} devices, but a benchmark measures one device; "
-            f"set MODAL_GPU to the type alone, such as {gpu_type.strip()}"
-        )
+    return _run_benchmark_command(command, output, device, summary_path=summary_path)
 
 
 def _save_benchmark_outputs(name: str, result: RunResult, no_table: str) -> Path | None:
@@ -644,54 +459,39 @@ def _save_benchmark_outputs(name: str, result: RunResult, no_table: str) -> Path
     return summary
 
 
-def _dispatch_revision_ab(reference: str, benchmark_args: str) -> None:
-    """Run the revision comparison remotely and save its records and ratio tables next to the checkout.
-
-    Args:
-        reference: Full 40-character commit to compare the checked-out commit against.
-        benchmark_args: Tuning for the comparison, such as ``--gain-presets wide``.
-    """
-    _require_single_benchmark_gpu()
-    candidate = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=False).stdout.strip()
-    if len(reference) != 40 or len(candidate) != 40:
-        sys.exit("the A/B needs --ab-reference as a full 40-character commit and a checkout whose HEAD is a commit")
-    print(
-        f"{_SEPARATOR}\nGPU REVISION A/B\n{_SEPARATOR}\n"
-        f"GPU request: {BENCHMARK_GPU} | reference: {reference} | candidate: {candidate}"
-    )
-
-    result = run_revision_ab.remote(reference=reference, candidate=candidate, benchmark_args=benchmark_args)
-
-    summary = _save_benchmark_outputs(AB_PRESET, result, "The comparison printed no table; see the run log.\n")
-    if not result["success"]:
-        if summary is not None and result["returncode"] and not result.get("gate_failure"):
-            print(f"The comparison exited with code {result['returncode']}; see the verdict lines in {summary}.")
-        sys.exit(result.get("gate_failure") or result["returncode"] or "The comparison produced no records")
-    print("The comparison passed its provenance and parity checks; read the verdict lines in the tables.")
-
-
-def _dispatch_benchmark(preset: str, benchmark_args: str) -> None:
-    """Run one benchmark preset remotely and save its JSONL and table next to the local checkout.
-
-    Args:
-        preset: One of :data:`BENCHMARK_PRESETS`.
-        benchmark_args: Extra benchmark arguments, such as ``--process-rounds 5``.
-    """
-    if preset not in BENCHMARK_PRESETS:
+def _dispatch_benchmark(preset: str, benchmark_args: str, reference: str) -> None:
+    """Run a benchmark or revision comparison remotely and save its outputs locally."""
+    is_ab = preset == AB_PRESET
+    if not is_ab and preset not in BENCHMARK_PRESETS:
         sys.exit(f"unknown preset {preset!r}; choose from {', '.join(BENCHMARK_PRESETS)}")
-    _require_single_benchmark_gpu()
     revision = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=False).stdout.strip()
-    print(
-        f"{_SEPARATOR}\nGPU BENCHMARK\n{_SEPARATOR}\n"
-        f"GPU request: {BENCHMARK_GPU} | preset: {preset} | revision: {revision}"
-    )
+    if is_ab:
+        if len(reference) != 40 or len(revision) != 40:
+            sys.exit("the A/B needs --ab-reference as a full 40-character commit and a checkout whose HEAD is a commit")
+        print(
+            f"{_SEPARATOR}\nGPU REVISION A/B\n{_SEPARATOR}\n"
+            f"GPU request: {BENCHMARK_GPU} | reference: {reference} | candidate: {revision}"
+        )
+        result = run_revision_ab.remote(reference=reference, candidate=revision, benchmark_args=benchmark_args)
+        no_table = "The comparison printed no table; see the run log."
+        no_records = "The comparison produced no records"
+        passed = "The comparison passed its provenance and parity checks; read the verdict lines in the tables."
+    else:
+        print(
+            f"{_SEPARATOR}\nGPU BENCHMARK\n{_SEPARATOR}\n"
+            f"GPU request: {BENCHMARK_GPU} | preset: {preset} | revision: {revision}"
+        )
+        result = run_benchmark.remote(preset=preset, benchmark_args=benchmark_args, git_revision=revision)
+        no_table = "The benchmark printed no results table; see the run log."
+        no_records = "Benchmark produced no records"
+        passed = "Benchmark passed its parity and completeness gates."
 
-    result = run_benchmark.remote(preset=preset, benchmark_args=benchmark_args, git_revision=revision)
-
-    _save_benchmark_outputs(preset, result, "The benchmark printed no results table; see the run log.\n")
+    summary = _save_benchmark_outputs(preset, result, no_table)
     if not result["success"]:
-        sys.exit(result.get("gate_failure") or result["returncode"] or "Benchmark produced no records")
-    print("Benchmark passed its parity and completeness gates.")
+        if is_ab and summary is not None and result["returncode"] and not result.get("gate_failure"):
+            print(f"The comparison exited with code {result['returncode']}; see the verdict lines in {summary}.")
+        sys.exit(result.get("gate_failure") or result["returncode"] or no_records)
+    print(passed)
 
 
 @app.local_entrypoint()
@@ -703,28 +503,12 @@ def main(
     benchmark_args: str = "",
     ab_reference: str = "",
 ) -> None:
-    """Dispatch the GPU run and save its log and available totals locally.
-
-    Args:
-        test_path: Path handed to pytest.
-        pytest_args: Extra pytest arguments.
-        min_devices: How many eligible CUDA devices the run requires.
-        benchmark_preset: Run this benchmark preset instead of pytest; one of
-            :data:`BENCHMARK_PRESETS`, or ``ab`` to compare revisions.
-        benchmark_args: Extra benchmark arguments, such as ``--gain-presets wide`` for the ``ab`` preset.
-        ab_reference: Full commit the ``ab`` preset compares the checked-out commit against.
-
-    Examples:
-        >>> # modal run .modal/runner.py --pytest-args "-v -k compiled"
-        >>> # modal run .modal/runner.py --benchmark-preset rfdetr
-        >>> # modal run .modal/runner.py --benchmark-preset ab --ab-reference <commit>
-    """
-    if benchmark_preset == AB_PRESET:
-        _dispatch_revision_ab(ab_reference, benchmark_args)
-        return
+    """Dispatch pytest or a benchmark preset and save its outputs locally."""
     if benchmark_preset:
-        _dispatch_benchmark(benchmark_preset, benchmark_args)
+        _dispatch_benchmark(benchmark_preset, benchmark_args, ab_reference)
         return
+    # A zero or negative minimum passes the device gate on any machine and reports a misleading success.
+    assert min_devices >= 1, f"min_devices must be at least 1, got {min_devices}"
     print(
         f"{_SEPARATOR}\nGPU TEST RUNNER\n{_SEPARATOR}\n"
         f"GPU request: {TEST_GPU} | Python: {PYTHON_VERSION} | minimum eligible devices: {min_devices}\n"

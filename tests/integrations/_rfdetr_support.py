@@ -9,6 +9,7 @@ local to that image's target block.
 """
 
 from dataclasses import dataclass
+from itertools import accumulate
 from typing import Literal
 
 import pytest
@@ -42,23 +43,20 @@ class CompactProblem:
     group_detr: int
 
 
-#: Shapes RF-DETR reaches in training, plus the two inputs that force its bucketed fallback.
-COMPACT_PROBLEMS = {
+#: Shapes RF-DETR reaches in training, plus the two inputs that force its bucketed fallback, as parametrize values.
+COMPACT_PROBLEM_PARAMS = [
     # Final + two auxiliary layers, mixed target counts including an empty image.
-    "rfdetr-step": CompactProblem((RFDETR_GROUP_WIDTH,) * 3, (0, 1, 5, 12, 30, 3), RFDETR_GROUP_DETR),
-    "single-layer-single-image": CompactProblem((RFDETR_GROUP_WIDTH,), (7,), RFDETR_GROUP_DETR),
-    "one-group": CompactProblem((RFDETR_GROUP_WIDTH,) * 2, (2, 30, 17), 1),
-    "every-image-empty": CompactProblem((RFDETR_GROUP_WIDTH,) * 2, (0, 0), RFDETR_GROUP_DETR),
+    pytest.param(CompactProblem((RFDETR_GROUP_WIDTH,) * 3, (0, 1, 5, 12, 30, 3), RFDETR_GROUP_DETR), id="rfdetr-step"),
+    pytest.param(CompactProblem((RFDETR_GROUP_WIDTH,), (7,), RFDETR_GROUP_DETR), id="single-layer-single-image"),
+    pytest.param(CompactProblem((RFDETR_GROUP_WIDTH,) * 2, (2, 30, 17), 1), id="one-group"),
+    pytest.param(CompactProblem((RFDETR_GROUP_WIDTH,) * 2, (0, 0), RFDETR_GROUP_DETR), id="every-image-empty"),
     # More targets than queries per group: padding cannot separate real columns, so RF-DETR
     # solves one bucket per distinct shape instead, including wide problems.
-    "more-targets-than-group-width": CompactProblem((4, 4), (6, 1, 0, 4), RFDETR_GROUP_DETR),
-    "targets-equal-group-width": CompactProblem((4,), (4, 1), RFDETR_GROUP_DETR),
+    pytest.param(CompactProblem((4, 4), (6, 1, 0, 4), RFDETR_GROUP_DETR), id="more-targets-than-group-width"),
+    pytest.param(CompactProblem((4,), (4, 1), RFDETR_GROUP_DETR), id="targets-equal-group-width"),
     # Layers with different query counts cannot share one padded batch either.
-    "mixed-query-counts": CompactProblem((RFDETR_GROUP_WIDTH, 200), (3, 9), RFDETR_GROUP_DETR),
-}
-
-#: `COMPACT_PROBLEMS` as parametrize values, each carrying its name as the test id.
-COMPACT_PROBLEM_PARAMS = [pytest.param(problem, id=name) for name, problem in COMPACT_PROBLEMS.items()]
+    pytest.param(CompactProblem((RFDETR_GROUP_WIDTH, 200), (3, 9), RFDETR_GROUP_DETR), id="mixed-query-counts"),
+]
 
 
 def compact_costs(problem: CompactProblem, *, kind: CostKind, seed: int) -> list[torch.Tensor]:
@@ -82,13 +80,6 @@ def compact_costs(problem: CompactProblem, *, kind: CostKind, seed: int) -> list
     return costs
 
 
-def _offsets(sizes: tuple[int, ...] | list[int]) -> list[int]:
-    offsets = [0]
-    for size in sizes:
-        offsets.append(offsets[-1] + size)
-    return offsets
-
-
 def assert_valid_matching(
     cost: torch.Tensor,
     sizes: tuple[int, ...] | list[int],
@@ -102,7 +93,7 @@ def assert_valid_matching(
     """
     assert len(pairs) == len(sizes)
     group_width = cost.shape[0] // group_detr
-    offsets = _offsets(sizes)
+    offsets = list(accumulate(sizes, initial=0))
     cost64 = cost.detach().to(device="cpu", dtype=torch.float64)
     objectives = []
     for image_index, (rows, cols) in enumerate(pairs):

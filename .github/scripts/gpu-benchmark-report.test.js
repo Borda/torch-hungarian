@@ -31,7 +31,7 @@ function build(overrides) {
 
 test('buildReport marks the run and each preset with its own outcome', () => {
   const dir = outputs({ 'benchmark-rfdetr.txt': 'table', 'benchmark-rfdetr.jsonl': jsonl([measured]), 'benchmark-wide.txt': 'table' });
-  const { body } = build({ jobResult: 'failure', presetResults: { rfdetr: 'success', wide: 'failure' }, outputDir: dir });
+  const body = build({ jobResult: 'failure', presetResults: { rfdetr: 'success', wide: 'failure' }, outputDir: dir });
   assert.match(body, /^## ❌ GPU benchmark results/);
   assert.match(body, /\*\*Job result:\*\* ❌ `failure` · \*\*GPU:\*\* L4/);
   assert.match(body, /### ✅ Preset `rfdetr`\n/);
@@ -41,13 +41,11 @@ test('buildReport marks the run and each preset with its own outcome', () => {
 
 test('buildReport never shows a preset without results as passed, even when its job succeeded', () => {
   const dir = outputs({ 'benchmark-rfdetr.txt': 'table', 'benchmark-rfdetr.jsonl': jsonl([measured]) });
-  const { body, comment } = build({ presetResults: { rfdetr: 'success', wide: 'success' }, outputDir: dir });
-  for (const text of [body, comment]) {
-    assert.match(text, /^## ⚠️ GPU benchmark results\n\n\*\*Job result:\*\* ✅ `success`/);
-    assert.match(text, /### ✅ Preset `rfdetr`\n/);
-    assert.match(text, /### ⚠️ Preset `wide` — results missing\n\nThe job succeeded, but neither its results table nor its JSONL records were found; the artifact download may have failed/);
-    assert.doesNotMatch(text, /### ✅ Preset `wide`/);
-  }
+  const body = build({ presetResults: { rfdetr: 'success', wide: 'success' }, outputDir: dir });
+  assert.match(body, /^## ⚠️ GPU benchmark results\n\n\*\*Job result:\*\* ✅ `success`/);
+  assert.match(body, /### ✅ Preset `rfdetr`\n/);
+  assert.match(body, /### ⚠️ Preset `wide` — results missing\n\nThe job succeeded, but neither its results table nor its JSONL records were found; the artifact download may have failed/);
+  assert.doesNotMatch(body, /### ✅ Preset `wide`/);
 });
 
 // A successful job whose JSONL is missing or holds no record left no evidence, so it never reads as passed.
@@ -59,12 +57,10 @@ for (const [name, records] of [
   test(`buildReport flags a successful preset whose JSONL is ${name} beside its table`, () => {
     const files = { 'benchmark-wide.txt': 'table' };
     if (records !== null) files['benchmark-wide.jsonl'] = records;
-    const { body, comment } = build({ presets: ['wide'], presetResults: { wide: 'success' }, outputDir: outputs(files) });
-    for (const text of [body, comment]) {
-      assert.match(text, /^## ⚠️ GPU benchmark results\n\n\*\*Job result:\*\* ✅ `success`/);
-      assert.match(text, /### ⚠️ Preset `wide` — JSONL records missing\n/);
-      assert.doesNotMatch(text, /✅ Preset/);
-    }
+    const body = build({ presets: ['wide'], presetResults: { wide: 'success' }, outputDir: outputs(files) });
+    assert.match(body, /^## ⚠️ GPU benchmark results\n\n\*\*Job result:\*\* ✅ `success`/);
+    assert.match(body, /### ⚠️ Preset `wide` — JSONL records missing\n/);
+    assert.doesNotMatch(body, /✅ Preset/);
   });
 }
 
@@ -74,21 +70,19 @@ for (const [name, records] of [
 ]) {
   test(`buildReport flags a successful preset whose JSONL holds ${name}`, () => {
     const dir = outputs({ 'benchmark-wide.txt': 'table', 'benchmark-wide.jsonl': records });
-    const { body, comment } = build({ presets: ['wide'], presetResults: { wide: 'success' }, outputDir: dir });
-    for (const text of [body, comment]) {
-      assert.match(text, /^## ⚠️ GPU benchmark results/);
-      assert.match(text, /### ⚠️ Preset `wide` — no measured record\n\nThe JSONL holds no measured record\.\n\n\*\*Limitations/);
-    }
+    const body = build({ presets: ['wide'], presetResults: { wide: 'success' }, outputDir: dir });
+    assert.match(body, /^## ⚠️ GPU benchmark results/);
+    assert.match(body, /### ⚠️ Preset `wide` — no measured record\n\nThe JSONL holds no measured record\.\n\n\*\*Limitations/);
   });
 }
 
 test('buildReport reads an empty results table as a missing one', () => {
   const dir = outputs({ 'benchmark-wide.txt': '\n', 'benchmark-wide.jsonl': jsonl([measured]) });
-  const { body } = build({ presets: ['wide'], presetResults: { wide: 'success' }, outputDir: dir });
+  const body = build({ presets: ['wide'], presetResults: { wide: 'success' }, outputDir: dir });
   assert.match(body, /### ⚠️ Preset `wide` — results table missing\n/);
 });
 
-test('buildReport keeps the comment under the GitHub limit with many long failures and big tables', () => {
+test('buildReport bounds the report and the listed records', () => {
   const failures = jsonl(Array.from({ length: 30 }, () => failure('x'.repeat(4000))));
   const dir = outputs({
     'benchmark-rfdetr.txt': 'row\n'.repeat(60000),
@@ -96,8 +90,11 @@ test('buildReport keeps the comment under the GitHub limit with many long failur
     'benchmark-wide.txt': 'row\n'.repeat(60000),
     'benchmark-wide.jsonl': failures,
   });
-  const { comment } = build({ jobResult: 'failure', outputDir: dir });
-  assert.ok(comment.length < GITHUB_COMMENT_LIMIT, `comment is ${comment.length} characters`);
+  const body = build({ jobResult: 'failure', outputDir: dir });
+  assert.ok(body.length < GITHUB_COMMENT_LIMIT, `report is ${body.length} characters`);
+  assert.equal((body.match(/^- `worker_failed`/gm) ?? []).length, 40);
+  assert.match(body, /10 more unmeasured records/);
+  assert.match(body, /`gpu-benchmark-wide` artifact/);
 });
 
 /** Stand-ins for the objects `actions/github-script` passes in. */

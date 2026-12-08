@@ -1,14 +1,14 @@
 name: Modal GPU Benchmarks
 
 # Manual trigger for the benchmark presets. The runs, the results table and the run summary live in
-# _modal-gpu-benchmarks.yml, which trigger-gpu-labels.yml also calls for the `gpu-benchmarks` label.
+# _modal-gpu-benchmarks.yml, which trigger-gpu-labels.yml also calls for the `run-gpu-benchmarks` label.
 # A run costs real money and needs the Modal credentials, so it never runs on push.
 
 on:
   workflow_dispatch:
     inputs:
       ref:
-        description: "Branch or commit SHA to benchmark; its own runner and benchmark script run, so it must be 881e5c3 or newer and define the chosen preset (ab needs 4770c35 or newer), or the run fails early"
+        description: "Revision to benchmark; uses its .modal/runner.py and must define the chosen preset"
         required: false
         default: ""
       gpu:
@@ -28,7 +28,7 @@ on:
         required: false
         default: ""
       benchmark_args:
-        description: "Extra arguments for the selected preset. Use --process-rounds 1 for a short run. Only single-revision presets accept --cold-cache populated"
+        description: "Extra arguments for the selected preset. Use --process-rounds 1 for a short run"
         required: false
         default: ""
 

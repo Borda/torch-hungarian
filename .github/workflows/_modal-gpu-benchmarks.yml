@@ -2,7 +2,7 @@ name: Modal GPU Benchmarks (reusable)
 
 # Runs the benchmark presets on a Modal GPU and reports the results table: to the run summary, and,
 # when the caller was a pull request, also as a pull request comment. The callers are
-# dispatch_gpu-benchmarks.yml (manual dispatch) and trigger-gpu-labels.yml (the `gpu-benchmarks` label). A run
+# dispatch_gpu-benchmarks.yml (manual dispatch) and trigger-gpu-labels.yml (label trigger). A run
 # costs real money and needs the Modal credentials, so it never runs on push. The label trigger is
 # deliberately `pull_request` and never `pull_request_target`: GitHub withholds secrets from fork
 # pull requests, so untrusted code cannot reach the Modal credentials even if the label is applied
@@ -32,7 +32,7 @@ on:
         type: string
         default: ""
       benchmark_args:
-        description: "Extra arguments for the selected preset. Use --process-rounds 1 for a short run. Only single-revision presets accept --cold-cache populated"
+        description: "Extra arguments for the selected preset. Use --process-rounds 1 for a short run"
         required: false
         type: string
         default: ""
@@ -45,10 +45,6 @@ on:
 permissions:
   contents: read
 
-env:
-  # Both callers pass a fixed preset name (a choice input or the default), never free text.
-  PRESETS: ${{ inputs.preset != 'all' && format('["{0}"]', inputs.preset) || '["rfdetr","wide"]' }}
-
 jobs:
   # A branch name given on dispatch can move while the GPU jobs run, and every job would check out
   # its own tip. Resolve the ref once, so all benchmark jobs and the report name the same commit.
@@ -56,6 +52,8 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       sha: ${{ steps.checkout.outputs.commit }}
+      # Both callers pass a fixed preset name (a choice input or the default), never free text.
+      presets: ${{ inputs.preset != 'all' && format('["{0}"]', inputs.preset) || '["rfdetr","wide"]' }}
     steps:
     - id: checkout
       uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
@@ -70,40 +68,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The env context is not available here, so this repeats the PRESETS expression.
-        preset: ${{ fromJSON(inputs.preset != 'all' && format('["{0}"]', inputs.preset) || '["rfdetr","wide"]') }}
+        preset: ${{ fromJSON(needs.gpu-benchmarks-resolve.outputs.presets) }}
     steps:
     - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
       with:
         ref: ${{ needs.gpu-benchmarks-resolve.outputs.sha }}
         persist-credentials: false
-
-    # The revision's own runner and benchmark script run on Modal, so an older revision may lack the
-    # preset. Fail here with the reason instead of after an image build. A revision from before the
-    # runner was renamed has `.modal/test_runner.py`, which runs the presets of that revision too.
-    - name: Check the revision supports the preset
-      id: support
-      env:
-        PRESET: ${{ matrix.preset }}
-      run: |
-        fail() { echo "::error::$1"; exit 1; }
-        runner=.modal/runner.py
-        [ -f "$runner" ] || runner=.modal/test_runner.py
-        [ -f "$runner" ] || fail "this revision has neither .modal/runner.py nor .modal/test_runner.py, so it cannot run benchmark presets; benchmark a newer revision"
-        grep -q -e '--benchmark-preset\|benchmark_preset' "$runner" \
-          || fail "this revision's $runner has no --benchmark-preset option; benchmark a newer revision"
-        if [ "$PRESET" = ab ]; then
-          [ -f benchmarks/revision_ab.py ] || fail "this revision has no benchmarks/revision_ab.py, so the ab preset is unavailable; benchmark a newer revision"
-          grep -q 'AB_PRESET\|ab-reference\|ab_reference' "$runner" \
-            || fail "this revision's $runner has no ab entry point (--ab-reference)"
-        else
-          script=benchmarks/benchmark.py
-          [ -f "$script" ] || script=tests/benchmark.py
-          [ -f "$script" ] || fail "this revision has neither benchmarks/benchmark.py nor tests/benchmark.py"
-          grep -q "^[[:space:]]*\"$PRESET\":" "$script" \
-            || fail "$script of this revision defines no '$PRESET' preset; benchmark a newer revision or choose another preset"
-        fi
-        echo "runner=$runner" >> "$GITHUB_OUTPUT"
 
     - name: Set up Python
       uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
@@ -134,14 +104,12 @@ jobs:
         PRESET: ${{ matrix.preset }}
         BENCHMARK_ARGS: ${{ inputs.benchmark_args }}
         AB_REFERENCE: ${{ inputs.reference }}
-        # The runner file the "Check the revision supports the preset" step found and checked.
-        RUNNER: ${{ steps.support.outputs.runner }}
       run: |
         args=(--benchmark-preset "$PRESET" --benchmark-args="$BENCHMARK_ARGS")
         if [ "$PRESET" = ab ]; then
           args+=(--ab-reference="$AB_REFERENCE")
         fi
-        modal run "$RUNNER" "${args[@]}"
+        modal run .modal/runner.py "${args[@]}"
 
     - name: Upload the benchmark results
       if: always()
@@ -153,10 +121,7 @@ jobs:
 
   gpu-benchmarks-report:
     needs: [gpu-benchmarks-resolve, gpu-benchmarks-run]
-    # On a pull request it runs when the resolver failed too: it then says so, and removes the label.
-    if: >-
-      always() && (needs.gpu-benchmarks-run.result != 'skipped'
-      || (needs.gpu-benchmarks-resolve.result != 'success' && github.event_name == 'pull_request'))
+    if: always() && needs.gpu-benchmarks-run.result != 'skipped'
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -186,53 +151,10 @@ jobs:
       env:
         JOB_RESULT: ${{ needs.gpu-benchmarks-run.result }}
         GPU: ${{ inputs.gpu }}
+        PRESETS: ${{ needs.gpu-benchmarks-resolve.outputs.presets }}
         # The one commit every benchmark job checked out; the run can start well after the label.
         TESTED_SHA: ${{ needs.gpu-benchmarks-resolve.outputs.sha }}
       with:
         script: |
           const report = require('./.github/scripts/gpu-benchmark-report.js');
           await report.report({ github, context, core });
-
-    - name: Remove the trigger label
-      id: remove-label
-      if: always() && github.event_name == 'pull_request'
-      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
-      continue-on-error: true
-      with:
-        script: |
-          await github.rest.issues.removeLabel({
-            owner: context.repo.owner,
-            repo: context.repo.repo,
-            issue_number: context.payload.pull_request.number,
-            name: 'run-gpu-benchmarks',
-          });
-
-    # The run job is skipped when the resolver fails, so the reporter has no results to read. This
-    # comment follows the label removal, so it states whether the label is gone instead of predicting it.
-    - name: Comment that the resolver failed
-      if: always() && needs.gpu-benchmarks-resolve.result != 'success' && github.event_name == 'pull_request'
-      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
-      env:
-        RESOLVE_RESULT: ${{ needs.gpu-benchmarks-resolve.result }}
-        # `outcome` is the removal's own result, before continue-on-error turns a failure into success.
-        LABEL_REMOVAL: ${{ steps.remove-label.outcome }}
-      with:
-        script: |
-          // The outcome markers come from the reporter checkout; the comment still posts without them.
-          let icon = () => '❔';
-          try {
-            ({ icon } = require('./.github/scripts/gpu-benchmark-report.js'));
-          } catch (error) {
-            core.warning(`Could not load the outcome markers: ${error.message}`);
-          }
-          const result = process.env.RESOLVE_RESULT;
-          const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
-          const label = process.env.LABEL_REMOVAL === 'success'
-            ? 'The `run-gpu-benchmarks` label was removed; apply it again to retry.'
-            : 'The `run-gpu-benchmarks` label could not be removed; remove it and apply it again to retry.';
-          await github.rest.issues.createComment({
-            owner: context.repo.owner,
-            repo: context.repo.repo,
-            issue_number: context.payload.pull_request.number,
-            body: `## ${icon(result)} GPU benchmark results\n\n**Job result:** ${icon(result)} \`${result}\` in the resolver job, before any GPU was requested, so no benchmark ran. See the [run log](${runUrl}) for the reason.\n\n${label}`,
-          });

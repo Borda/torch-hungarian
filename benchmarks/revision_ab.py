@@ -12,15 +12,14 @@ Usage:
 Outputs: Write JSONL evidence and print and save per-shape warm time ratios and verdicts. A ratio below
     1.0 means the candidate is faster than the reference.
 Failure: Exit zero for measured PASS and FAIL verdicts. Exit with :data:`INCOMPLETE_EXIT_CODE` after
-    writing tables for incomplete coverage. Reject incompatible revisions, unexpected provenance,
-    failed SciPy parity, or a failed subprocess.
+    writing tables for incomplete coverage. Reject unexpected provenance, failed SciPy parity, or a
+    failed subprocess, such as a revision whose benchmark lacks the lane's options or call.
 Used by: The Modal ``ab`` preset runs this script inside one container.
 """
 
 from __future__ import annotations
 
 import argparse
-import ast
 import json
 import math
 import os
@@ -29,9 +28,6 @@ import statistics
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable
-from decimal import Decimal
-from functools import partial
 from pathlib import Path
 from typing import NamedTuple
 
@@ -62,46 +58,14 @@ PRESET_SHAPES: dict[str, frozenset[tuple[int, int, int]]] = {
 #: It differs from 1 (an uncaught error) and 2 (a command-line error).
 INCOMPLETE_EXIT_CODE = 3
 
-#: Measurement-scope label that every Triton record of a benchmark from before release 0.2.0 carried, in every
-#: validation mode.
-_HISTORICAL_VALIDATION_LABEL = "solver validation"
-
-#: Labels the current benchmark writes instead: the in-kernel check in every mode, and the checked-mode
-#: work outside the kernel in every mode but ``off``. The timing boundary, the full public call, is the same.
-_IN_KERNEL_VALIDATION_LABEL = "in-kernel validation"
-_CHECKED_MODE_VALIDATION_LABEL = "checked-mode validation outside the kernel"
-
 #: Relative tolerance between a record's aggregate warm median and the median recomputed from its rounds.
 _AGGREGATE_REL_TOL = 1e-9
 
 #: Environment variables that would point the harness at another checkout or revision.
 _FOREIGN_ENVIRONMENT = ("TLA_BENCHMARK_SOURCE_PATH", "TLA_BENCHMARK_GIT_REVISION", "TLA_BENCHMARK_CHECKOUT")
 
-#: The current layout and the location used by compatible historical revisions.
-_BENCHMARK_SCRIPTS = ("benchmarks/benchmark.py", "tests/benchmark.py")
-
-#: Progress lines a benchmark child writes on a pipe: the current benchmark's count line, and the tqdm bar
-#: that an older revision draws even when its stderr is not a terminal. Only the completed count is read;
-#: the bar's glyphs are not matched, since they can arrive undecodable.
-_PROGRESS_LINES = (
-    re.compile(r"Benchmark cases: (?P<done>[0-9]+)/[0-9]+(?P<ending>\r?\n)?"),
-    re.compile(r"Benchmark cases: +[0-9]+%\|[^|]*\| (?P<done>[0-9]+)/[0-9]+ \[[^\]]*\] *(?P<ending>\r\n|\r|\n)?"),
-)
-
 Shape = tuple[int, int, int]
 _PACKAGE_SOURCE = Path("src/torch_linear_assignment/assignment.py")
-
-
-def benchmark_script(repo: Path) -> str:
-    """Return the path, relative to ``repo``, of the benchmark script that checkout carries.
-
-    Args:
-        repo: Checkout of one revision.
-
-    Returns:
-        The first of the known locations that exists, or the current one when none does.
-    """
-    return next((script for script in _BENCHMARK_SCRIPTS if (repo / script).is_file()), _BENCHMARK_SCRIPTS[0])
 
 
 class BenchmarkLane(NamedTuple):
@@ -111,9 +75,9 @@ class BenchmarkLane(NamedTuple):
     validation: str
     harness: Path | None = None
 
-    def script(self, repo: Path) -> str:
+    def script(self) -> str:
         """Return the shared script path or the revision's own checkout-relative script."""
-        return benchmark_script(repo) if self.harness is None else str(self.harness)
+        return "benchmarks/benchmark.py" if self.harness is None else str(self.harness)
 
 
 _ASSIGNMENT_LANE = BenchmarkLane("public_cuda", "full")
@@ -159,7 +123,7 @@ def _check_record(record: object, revision: str, repo: Path, rounds: int, path: 
         "dtype": record["input_dtype"] == "float32",
         "isolation": record["process_isolated"] is True,
         "clean checkout": source["benchmark_git_dirty"] == "clean",
-        "benchmark path": Path(source["benchmark_path"]) == (repo / lane.script(repo)).resolve(),
+        "benchmark path": Path(source["benchmark_path"]) == (repo / lane.script()).resolve(),
         "package origin": Path(source["assignment_module_origin"]) == (repo / _PACKAGE_SOURCE).resolve(),
         "implementation": record.get("implementation") == "triton",
         "parity": record["parity"].get("exact") is True,
@@ -260,22 +224,6 @@ def warm_medians(records: list[dict]) -> dict[Shape, float]:
     return {shape: statistics.median(values) for shape, values in _round_medians(records).items()}
 
 
-def _current_scope_labels(included: list[str], validation_mode: str) -> list[str]:
-    """Translate the validation label of an older benchmark into the labels the current one writes.
-
-    Only the one known historical label is translated, the way the current benchmark derives its labels
-    from the validation mode, so a record that lacks a validation label or carries an unknown one still
-    differs from a current record.
-    """
-    current = [_IN_KERNEL_VALIDATION_LABEL]
-    if validation_mode != "off":
-        current.append(_CHECKED_MODE_VALIDATION_LABEL)
-    labels: list[str] = []
-    for label in included:
-        labels.extend(current if label == _HISTORICAL_VALIDATION_LABEL else [label])
-    return sorted(labels)
-
-
 def measurement_protocols(records: list[dict]) -> dict[Shape, dict]:
     """Collect comparable workload and timing fields for each shape and check round agreement."""
     protocols = {}
@@ -284,12 +232,8 @@ def measurement_protocols(records: list[dict]) -> dict[Shape, dict]:
         try:
             warm = record["timing"]["warm_ms"]
             scope = record["measurement_scope"]
-            # An older benchmark wrote one validation label for the same full public-call boundary.
-            scope = {
-                **scope,
-                "included": _current_scope_labels(scope["included"], record["validation_mode"]),
-                "excluded": sorted(scope["excluded"]),
-            }
+            # The order of the scope labels carries no meaning.
+            scope = {**scope, "included": sorted(scope["included"]), "excluded": sorted(scope["excluded"])}
             protocol = {
                 "input_sha256": record["input_sha256"],
                 "seed": record["seed"],
@@ -372,32 +316,6 @@ def is_complete(comparison: Comparison) -> bool:
     return bool(comparison.candidate) and not comparison.skipped and not missing_shapes(comparison)
 
 
-def _format_limit(limit: float) -> str:
-    """Print a verdict limit with two decimals, or in full when two decimals would print another number."""
-    text = f"{limit:.2f}"
-    return text if float(text) == limit else repr(limit)
-
-
-def _format_measured(value: float, limit: float) -> str:
-    """Print a measured ratio with three decimals, or more when three would move it across its limit."""
-    for places in range(3, 18):
-        text = f"{value:.{places}f}"
-        if (float(text) > limit) == (value > limit):
-            return text
-    return repr(value)
-
-
-def _format_gain_and_drift(gain: float, drift: float) -> tuple[str, str]:
-    """Print both as percentages with one decimal, or more until the gain reads above the drift exactly when it is."""
-    # Scaled as decimals: multiplying floats by 100 can round two different ratios to one percentage.
-    percents = Decimal(gain) * 100, Decimal(drift) * 100
-    for places in range(1, 21):
-        shown = f"{percents[0]:.{places}f}", f"{percents[1]:.{places}f}"
-        if (Decimal(shown[0]) > Decimal(shown[1])) == (gain > drift):
-            break
-    return shown
-
-
 def verdict(
     comparison: Comparison,
     gain_threshold: float,
@@ -419,19 +337,15 @@ def verdict(
         drift = statistics.median(abs(ratio - 1.0) for ratio in comparison.repeat.values())
         gain = 1.0 - median
         passed = median <= gain_threshold and gain > drift
-        shown_gain, shown_drift = _format_gain_and_drift(gain, drift)
         return (
-            f"{'PASS' if passed else 'FAIL'}: {comparison.preset} median ratio "
-            f"{_format_measured(median, gain_threshold)} "
-            f"(gain {shown_gain}%, needs at most {_format_limit(gain_threshold)} "
-            f"and more than the drift {shown_drift}%)"
+            f"{'PASS' if passed else 'FAIL'}: {comparison.preset} median ratio {median:.4f} "
+            f"(gain {gain:.2%}, needs at most {gain_threshold:.4f} and more than the drift {drift:.2%})"
         )
     worst = max(comparison.candidate.values())
     passed = median <= median_guard and worst <= guard
     return (
-        f"{'PASS' if passed else 'FAIL'}: {comparison.preset} median ratio {_format_measured(median, median_guard)}, "
-        f"worst ratio {_format_measured(worst, guard)} "
-        f"(needs at most {_format_limit(median_guard)} and {_format_limit(guard)})"
+        f"{'PASS' if passed else 'FAIL'}: {comparison.preset} median ratio {median:.4f}, "
+        f"worst ratio {worst:.4f} (needs at most {median_guard:.4f} and {guard:.4f})"
     )
 
 
@@ -478,177 +392,28 @@ def _checkout_benchmark(repo: Path, run: Run, lane: BenchmarkLane = _ASSIGNMENT_
     return environment
 
 
-def _check_indices_function(repo: Path, run: Run) -> None:
-    """Require the indices function in the revision source without importing the package."""
-    source = repo / _PACKAGE_SOURCE
-    expected = "batch_linear_assignment_indices"
-    prefix = (
-        f"{run.label} {run.revision} has an incompatible benchmark: expected {expected} in {_PACKAGE_SOURCE.as_posix()}"
-    )
-    try:
-        definitions = ast.parse(source.read_bytes(), filename=str(source)).body
-    except (OSError, SyntaxError) as error:
-        raise ValueError(f"{prefix}: {error}") from error
-    if not any(isinstance(node, ast.FunctionDef) and node.name == expected for node in definitions):
-        raise ValueError(prefix)
+def run_preset(
+    repo: Path, run: Run, preset: str, rounds: int, output: Path, *, lane: BenchmarkLane = _ASSIGNMENT_LANE
+) -> None:
+    """Measure one preset with the lane's script and the revision's package; the child's output passes through.
 
-
-def check_benchmark_compatibility(
-    repo: Path, run: Run, presets: list[str], *, lane: BenchmarkLane = _ASSIGNMENT_LANE
-) -> bool:
-    """Check the lane's requirements and report whether its script supports counting cases."""
+    Raises:
+        subprocess.CalledProcessError: The child failed.
+    """
     environment = _checkout_benchmark(repo, run, lane)
-    if lane.harness is not None:
-        _check_indices_function(repo, run)
-        return True
-    script = benchmark_script(repo)
-    prefix = f"{run.label} {run.revision} has an incompatible benchmark"
-    if not (repo / script).is_file() or not (repo / _PACKAGE_SOURCE).is_file():
-        raise ValueError(f"{prefix}: expected a benchmark script and {_PACKAGE_SOURCE.as_posix()}")
-    help_result = subprocess.run(
-        [sys.executable, script, "--help"], cwd=repo, env=environment, capture_output=True, text=True, check=False
-    )
-    if help_result.returncode:
-        raise ValueError(f"{prefix}: cannot read CLI help: {help_result.stderr.strip()}")
-    required = {
-        "--preset",
-        "--backends",
-        "--validation-modes",
-        "--dtypes",
-        "--process-rounds",
-        "--expect-implementation",
-        "--label",
-        "--output",
-    }
-    available = set(re.findall(r"--[a-z][a-z-]+", help_result.stdout))
-    if missing := sorted(required - available):
-        raise ValueError(f"{prefix}: missing CLI options {', '.join(missing)}")
-    choices = re.search(r"--preset(?:[ =]+)\{([^}]+)\}", help_result.stdout)
-    if choices and (unsupported := set(presets) - set(choices[1].split(","))):
-        raise ValueError(f"{prefix}: unsupported presets {', '.join(sorted(unsupported))}")
-    return "--count-cases" in available
-
-
-def _preset_options(preset: str, rounds: int, lane: BenchmarkLane) -> list[str]:
-    """Use the same case selectors for the count probe and the measured pass."""
-    return [
+    command = [
+        sys.executable,
+        lane.script(),
         f"--preset={preset}",
         f"--backends={lane.backend}",
         f"--validation-modes={lane.validation}",
         "--dtypes=float32",
         f"--process-rounds={rounds}",
-    ]
-
-
-def _count_cases(
-    repo: Path, run: Run, preset: str, rounds: int, *, has_count_option: bool, lane: BenchmarkLane = _ASSIGNMENT_LANE
-) -> int | None:
-    """Count a revision's workload without launching its measurement loop."""
-    try:
-        environment = _checkout_benchmark(repo, run, lane)
-        script = lane.script(repo)
-        command = [script, "--count-cases"]
-        if not has_count_option:
-            # Older revisions expose the case matrix but only run measurements from the script entry point.
-            command = [
-                "-c",
-                (
-                    "import runpy, sys\n"
-                    "from pathlib import Path\n"
-                    "sys.argv = sys.argv[1:]\n"
-                    "sys.path[0] = str(Path(sys.argv[0]).resolve().parent)\n"
-                    "benchmark = runpy.run_path(sys.argv[0])\n"
-                    "print(len(benchmark['_case_matrix'](benchmark['_arguments']())))"
-                ),
-                script,
-            ]
-        result = subprocess.run(
-            [sys.executable, *command, *_preset_options(preset, rounds, lane)],
-            cwd=repo,
-            env=environment,
-            capture_output=True,
-            check=False,
-        )
-        if result.returncode:
-            return None
-        stdout = result.stdout.decode("utf-8").strip()
-        if not re.fullmatch(r"[0-9]+", stdout):
-            return None
-        return int(stdout) or None
-    except (OSError, ValueError, subprocess.CalledProcessError):
-        return None
-
-
-def _rewrite_progress(
-    line: str,
-    pass_number: int,
-    pass_total: int,
-    preset: str,
-    label: str,
-    completed_before: int,
-    total_cases: int,
-) -> tuple[str, int | None]:
-    """Number exact case progress lines against the session total and return their child-local completion count.
-
-    A tqdm bar keeps its own line ending, so a terminal still redraws it in place.
-    """
-    match = next((found for pattern in _PROGRESS_LINES if (found := pattern.fullmatch(line))), None)
-    if match is None:
-        return line, None
-    completed = int(match["done"])
-    counts = f"{completed_before + completed}/{total_cases}"
-    return (
-        f"A/B pass {pass_number}/{pass_total} ({preset}, {label}) · Benchmark cases: {counts}{match['ending'] or ''}",
-        completed,
-    )
-
-
-def run_preset(
-    repo: Path,
-    run: Run,
-    preset: str,
-    rounds: int,
-    output: Path,
-    rewrite_stderr: Callable[[str], tuple[str, int | None]],
-    *,
-    lane: BenchmarkLane = _ASSIGNMENT_LANE,
-) -> int | None:
-    """Measure one preset with the lane's script and the revision's package, streaming diagnostics.
-
-    Returns:
-        The last completion count reported by the child, if present.
-
-    Raises:
-        subprocess.CalledProcessError: The child failed after its diagnostics were forwarded.
-
-    Examples:
-        Pass a callback that leaves each diagnostic line intact and provides no completion count::
-
-            run_preset(repo, run, "rfdetr", 3, output, lambda line: (line, None))
-    """
-    environment = _checkout_benchmark(repo, run, lane)
-    command = [
-        sys.executable,
-        lane.script(repo),
-        *_preset_options(preset, rounds, lane),
         "--expect-implementation=triton",
         f"--label={RUN_LABEL}",
         f"--output={output}",
     ]
-    completed = None
-    with subprocess.Popen(
-        command, cwd=repo, env=environment, stderr=subprocess.PIPE, text=True, errors="replace"
-    ) as child:
-        assert child.stderr is not None
-        child.stderr.reconfigure(newline="")
-        for line in child.stderr:
-            rewritten, count = rewrite_stderr(line)
-            if count is not None:
-                completed = count
-            print(rewritten, end="", file=sys.stderr, flush=True)
-        if returncode := child.wait():
-            raise subprocess.CalledProcessError(returncode, command)
-    return completed
+    subprocess.run(command, cwd=repo, env=environment, check=True)
 
 
 def _archive_pass(combined: Path, output: Path, run: Run, preset: str, error: Exception | None) -> None:
@@ -692,22 +457,6 @@ def _positive_integer(text: str) -> int:
     return value
 
 
-def _gain_presets_error(gain_presets: tuple[str, ...], presets: tuple[str, ...]) -> str | None:
-    """Explain a gain selection outside the run and name a selection the run accepts, or return ``None``."""
-    excluded = sorted(set(gain_presets) - set(presets))
-    if not excluded:
-        return None
-    accepted = [preset for preset in gain_presets if preset in presets] or list(presets)
-    message = (
-        f"--gain-presets must be a subset of --presets; not in --presets: {', '.join(excluded)}; "
-        f"pass --gain-presets={','.join(accepted)} or add {', '.join(excluded)} to --presets "
-        f"(--gain-presets defaults to {','.join(DEFAULT_GAIN_PRESETS)})"
-    )
-    if gain_presets == DEFAULT_GAIN_PRESETS:
-        message += ". For a guard-only run, pass --gain-presets=none."
-    return message
-
-
 def _parse_gain_presets(parser: argparse.ArgumentParser, selection: str, presets: tuple[str, ...]) -> tuple[str, ...]:
     """Validate the gain requirements against the selected workloads."""
     if selection == "none":
@@ -721,8 +470,8 @@ def _parse_gain_presets(parser: argparse.ArgumentParser, selection: str, presets
         parser.error(f"--gain-presets accepts only {', '.join(PRESET_SHAPES)}; unsupported: {', '.join(unsupported)}")
     if len(set(gain_presets)) != len(gain_presets):
         parser.error("--gain-presets names a preset more than once")
-    if error := _gain_presets_error(gain_presets, presets):
-        parser.error(error)
+    if not set(gain_presets) <= set(presets):
+        parser.error("--gain-presets must be a subset of --presets")
     return gain_presets
 
 
@@ -794,37 +543,6 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
     return arguments
 
 
-def _prepare_case_counts(
-    repo: Path,
-    runs: list[Run],
-    presets: list[str],
-    passes: list[tuple[str, int, Run]],
-    rounds: int,
-    lane: BenchmarkLane,
-) -> dict[tuple[str, str], int]:
-    """Preflight every revision and count its workload before any measurements start."""
-    count_options = {}
-    for run in runs:
-        if run.revision not in count_options:
-            count_options[run.revision] = check_benchmark_compatibility(repo, run, presets, lane=lane)
-    candidate = runs[1]
-    if not count_options[candidate.revision]:
-        raise ValueError(f"the candidate benchmark at {candidate.revision} must support --count-cases")
-
-    case_counts = {}
-    for preset, _, run in passes:
-        key = preset, run.revision
-        if key in case_counts:
-            continue
-        has_count_option = count_options[run.revision]
-        count = _count_cases(repo, run, preset, rounds, has_count_option=has_count_option, lane=lane)
-        if count is None:
-            method = "--count-cases" if has_count_option else "historical case enumeration"
-            raise ValueError(f"the {run.label} benchmark at {run.revision} cannot count {preset} cases using {method}")
-        case_counts[key] = count
-    return case_counts
-
-
 def main(argv: list[str] | None = None) -> int:
     """Run the comparison, write the records and the summary, and return the exit code.
 
@@ -855,33 +573,17 @@ def main(argv: list[str] | None = None) -> int:
         repo = directory / "repo"
         subprocess.run(["git", "clone", "-q", arguments.repo_url, str(repo)], check=True)
         passes = _build_passes(presets, runs)
-        case_counts = _prepare_case_counts(repo, runs, presets, passes, arguments.process_rounds, lane)
-        total_cases = sum(case_counts[preset, run.revision] for preset, _, run in passes)
-        completed_before = 0
         preset_records = []
         for pass_number, (preset, index, run) in enumerate(passes, start=1):
+            print(f"A/B pass {pass_number}/{len(passes)} ({preset}, {run.label})", file=sys.stderr, flush=True)
             output = directory / f"ab-{preset}-{index}-{run.revision[:12]}.jsonl"
-            expected_cases = case_counts[preset, run.revision]
-            rewrite_stderr = partial(
-                _rewrite_progress,
-                pass_number=pass_number,
-                pass_total=len(passes),
-                preset=preset,
-                label=run.label,
-                completed_before=completed_before,
-                total_cases=total_cases,
-            )
             try:
-                completed = run_preset(repo, run, preset, arguments.process_rounds, output, rewrite_stderr, lane=lane)
-                # The probe and the child's progress both count case matrix entries across all rounds.
-                if completed is not None and completed != expected_cases:
-                    raise ValueError(f"{preset} ({run.label}): expected {expected_cases} cases, reported {completed}")
+                run_preset(repo, run, preset, arguments.process_rounds, output, lane=lane)
                 records = validated_records(output, run.revision, repo, arguments.process_rounds, lane=lane)
             except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
                 _archive_pass(combined, output, run, preset, error)
                 raise
             _archive_pass(combined, output, run, preset, None)
-            completed_before += expected_cases
             preset_records.append(records)
 
             # Finish each preset's comparisons before the next preset can fail or start measuring.

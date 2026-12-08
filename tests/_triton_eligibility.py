@@ -7,7 +7,6 @@ which solver ran with ``record_solves``.
 """
 
 import importlib
-import re
 import sys
 from collections.abc import Callable
 from typing import Any
@@ -15,7 +14,7 @@ from typing import Any
 import pytest
 import torch
 
-MINIMUM_TORCH_VERSION = (2, 4)
+from torch_linear_assignment.assignment import _torch_supports_triton
 
 #: Readable names for the ``sys.platform`` values of the non-Linux hosts the package supports.
 _PLATFORM_NAMES = {"darwin": "macOS", "win32": "Windows"}
@@ -30,8 +29,7 @@ def compiled_triton_skip_reason() -> str | None:
         return "compiled Triton acceptance requires an available CUDA device"
     if torch.version.cuda is None:
         return "compiled Triton acceptance requires a CUDA-enabled PyTorch build"
-    version = re.match(r"(\d+)\.(\d+)", torch.__version__)
-    if version is None or tuple(map(int, version.groups())) < MINIMUM_TORCH_VERSION:
+    if not _torch_supports_triton():
         return "compiled Triton acceptance requires PyTorch 2.4 or newer"
     try:
         importlib.import_module("triton")
@@ -51,24 +49,16 @@ def compiled_device_params() -> "list[pytest.ParameterSet]":
     params: list[pytest.ParameterSet] = []
     for device_index in range(torch.cuda.device_count()):
         capability = torch.cuda.get_device_capability(device_index)
-        device = torch.device(f"cuda:{device_index}")
-        if capability < (8, 0):
-            params.append(
-                pytest.param(
-                    device,
-                    marks=pytest.mark.skip(
-                        reason=(
-                            "compiled Triton acceptance requires NVIDIA compute "
-                            f"capability >= 8.0; cuda:{device_index} is {capability}"
-                        )
-                    ),
-                    id=f"cuda-{device_index}-sm-{capability[0]}{capability[1]}",
-                )
+        too_old = pytest.mark.skip(
+            reason=(
+                "compiled Triton acceptance requires NVIDIA compute "
+                f"capability >= 8.0; cuda:{device_index} is {capability}"
             )
-            continue
+        )
         params.append(
             pytest.param(
-                device,
+                torch.device(f"cuda:{device_index}"),
+                marks=too_old if capability < (8, 0) else (),
                 id=f"cuda-{device_index}-sm-{capability[0]}{capability[1]}",
             )
         )
