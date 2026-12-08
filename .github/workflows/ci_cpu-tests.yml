@@ -143,25 +143,7 @@ jobs:
       env:
         REPO: ${{ github.repository }}
         REF: ${{ github.sha }}
-      shell: python
-      run: |
-        import glob, os, sys, zipfile
-        from email import message_from_string
-        from pathlib import Path
-
-        sys.path.insert(0, ".github/scripts")
-        from readme_absolute_urls import absolutize
-
-        repo, ref = os.environ["REPO"], os.environ["REF"]
-        wheel = glob.glob("dist/*.whl")[0]
-        with zipfile.ZipFile(wheel) as archive:
-            name = next(n for n in archive.namelist() if n.endswith(".dist-info/METADATA"))
-            description = message_from_string(archive.read(name).decode("utf-8")).get_payload()
-        prefix = f"https://raw.githubusercontent.com/{repo}/{ref}/"
-        assert prefix in description, f"no rewritten image link with prefix {prefix} in {wheel}"
-        # A second rewrite finds the destinations the parser still sees as relative; code and comments do not count.
-        _, left = absolutize(description, repo, ref, Path.cwd())
-        assert not left, f"relative links survived in {wheel}: {[target for target, _ in left]}"
+      run: python .github/scripts/check_wheel_description_links.py --repo "$REPO" --ref "$REF"
 
     - name: Upload distributions
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2

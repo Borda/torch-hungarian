@@ -37,30 +37,9 @@ jobs:
 
     - name: Verify wheel and source distribution against the release tag
       working-directory: /tmp
-      shell: python
-      run: |
-        import importlib.metadata as metadata
-        import importlib.util
-        import os
-        import subprocess
-        import sys
-        from pathlib import Path
-
-        workspace = Path(os.environ["GITHUB_WORKSPACE"]).resolve()
-        expected = os.environ["GITHUB_REF_NAME"].removeprefix("v")
-        for pattern in ("*.whl", "*.tar.gz"):
-            found = sorted((workspace / "dist").glob(pattern))
-            assert found, f"no {pattern} distribution in {workspace / 'dist'}"
-            for path in found:
-                pip = [sys.executable, "-m", "pip", "install", "--no-deps", "--force-reinstall", str(path)]
-                subprocess.run(pip, check=True)
-                # The install happened after this interpreter started, so drop its cached directory listings.
-                importlib.invalidate_caches()
-                actual = metadata.version("torch-hungarian")
-                assert actual == expected, f"release tag {expected!r} != {path.name} version {actual!r}"
-                origin = Path(importlib.util.find_spec("torch_linear_assignment").origin).resolve()
-                assert workspace not in origin.parents, f"{path.name} import shadowed by the checkout: {origin}"
-                print(f"{path.name}: version {actual} | module {origin}", flush=True)
+      run: >-
+        python "$GITHUB_WORKSPACE/.github/scripts/verify_distributions.py"
+        --workspace "$GITHUB_WORKSPACE" --tag "$GITHUB_REF_NAME"
 
     - name: Upload verified distributions
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
