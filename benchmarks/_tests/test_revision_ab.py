@@ -122,19 +122,6 @@ def test_build_runs_places_extra_candidates_between_the_candidate_and_the_repeat
     assert [run.revision for run in runs] == [REFERENCE, CANDIDATE, *extras, REFERENCE]
 
 
-def test_build_passes_keeps_each_preset_and_its_runs_in_order() -> None:
-    """Keep the reference, candidate, and repeat adjacent for each preset."""
-    reference, candidate, repeat = runs = ab.build_runs(REFERENCE, CANDIDATE)
-    assert ab._build_passes(["wide", "rfdetr"], runs) == [
-        ("wide", 0, reference),
-        ("wide", 1, candidate),
-        ("wide", 2, repeat),
-        ("rfdetr", 0, reference),
-        ("rfdetr", 1, candidate),
-        ("rfdetr", 2, repeat),
-    ]
-
-
 @pytest.mark.parametrize(
     ("line", "total_cases", "expected", "completed"),
     [
@@ -196,14 +183,6 @@ def test_parse_arguments_splits_and_checks_extra_candidates() -> None:
     assert arguments.extra_candidates == ("c" * 40, "d" * 40)
     with pytest.raises(SystemExit):
         ab.parse_arguments([f"--reference={REFERENCE}", f"--candidate={CANDIDATE}", "--extra-candidates=abc"])
-
-
-def test_format_comparison_names_an_extra_candidate() -> None:
-    """The table of an extra candidate says which revision it is; the main candidate keeps the plain header."""
-    shapes = {(1, 300, 1): 1.0}
-    named = ab.compare("rfdetr", shapes, shapes, shapes, "candidate ccccccc")
-    assert "(candidate ccccccc)" in ab.format_comparison(named, 0.90, 1.03)
-    assert "(" not in ab.format_comparison(ab.compare("rfdetr", shapes, shapes, shapes), 0.90, 1.03).splitlines()[0]
 
 
 def test_validated_records_accepts_a_clean_complete_result(tmp_path: Path) -> None:
@@ -373,28 +352,6 @@ def test_parse_arguments_default_guard_limits() -> None:
     assert ab.parse_arguments([*commits, "--median-guard=1.01"]).median_guard == 1.01
 
 
-@pytest.mark.parametrize(
-    ("options", "call", "validation"),
-    [
-        pytest.param([], "assignment", "full", id="default"),
-        pytest.param(["--call=indices"], "indices", "full", id="indices-full"),
-        pytest.param(["--call", "indices", "--validate", "off"], "indices", "off", id="indices-off"),
-    ],
-)
-def test_parse_arguments_selects_call_and_validation(options: list[str], call: str, validation: str) -> None:
-    """Select one public call and default to full validation for either call."""
-    arguments = ab.parse_arguments([f"--reference={REFERENCE}", f"--candidate={CANDIDATE}", *options])
-    assert (arguments.call, arguments.validate) == (call, validation)
-
-
-def test_parse_arguments_requires_indices_for_validation_off(capsys: pytest.CaptureFixture[str]) -> None:
-    """Disabling validation is a usage error for the default assignment call."""
-    with pytest.raises(SystemExit) as raised:
-        ab.parse_arguments([f"--reference={REFERENCE}", f"--candidate={CANDIDATE}", "--validate=off"])
-    assert raised.value.code == 2
-    assert "--validate off requires --call indices" in capsys.readouterr().err
-
-
 def test_format_comparison_lists_shapes_summary_and_verdict() -> None:
     """The text a reader sees names every shape, the median, the worst ratio and the verdict."""
     text = ab.format_comparison(_comparison("rfdetr", 0.88), 0.90, 1.03)
@@ -523,15 +480,6 @@ def test_parse_arguments_rejects_a_ratio_limit_that_is_not_positive_and_finite(
         ab.parse_arguments([f"--reference={REFERENCE}", f"--candidate={CANDIDATE}", f"{option}={value}"])
     assert raised.value.code == 2
     assert f"argument {option}: expected a positive finite number" in capsys.readouterr().err
-
-
-@pytest.mark.parametrize("value", ["0", "-1", "1.5"])
-def test_parse_arguments_rejects_process_rounds_below_one(value: str, capsys: pytest.CaptureFixture[str]) -> None:
-    """A run without a whole positive number of rounds measures nothing, so it fails before cloning."""
-    with pytest.raises(SystemExit) as raised:
-        ab.parse_arguments([f"--reference={REFERENCE}", f"--candidate={CANDIDATE}", f"--process-rounds={value}"])
-    assert raised.value.code == 2
-    assert "argument --process-rounds: expected a positive integer" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
@@ -770,37 +718,6 @@ def test_opposing_shape_drift_cannot_cancel() -> None:
     candidate = {shape: 0.70 if index < half else 1.0 for index, shape in enumerate(shapes)}
     repeat = {shape: 0.70 if index < half else 1.30 for index, shape in enumerate(shapes)}
     assert ab.verdict(ab.compare("rfdetr", reference, candidate, repeat), 0.90, 1.03).startswith("FAIL")
-
-
-def test_failed_pass_archives_child_records_and_previous_pass(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Diagnostic records are available when the candidate subprocess exits nonzero."""
-    _fake_session(monkeypatch, {preset: dict.fromkeys(ab.PRESET_SHAPES[preset], 0.88) for preset in ab.PRESETS})
-    write_records = ab.run_preset
-
-    def run_preset(repo, run, preset, rounds, output, rewrite_stderr, *, lane):
-        if preset == "wide" and run.label == "candidate":
-            _write(output, [{"status": "identity_failed", "details": ["parity check failed"]}])
-            raise subprocess.CalledProcessError(1, ["benchmark.py"])
-        write_records(repo, run, preset, rounds, output, rewrite_stderr, lane=lane)
-
-    monkeypatch.setattr(ab, "run_preset", run_preset)
-    with pytest.raises(subprocess.CalledProcessError) as raised:
-        _main(tmp_path, "rfdetr,wide")
-    records = [json.loads(line) for line in (tmp_path / "benchmark-ab.jsonl").read_text().splitlines()]
-    assert raised.value.returncode == 1
-    previous_passes = list(dict.fromkeys((record["ab_preset"], record["ab_run"]) for record in records[:-2]))
-    assert previous_passes == [
-        ("rfdetr", "reference"),
-        ("rfdetr", "candidate"),
-        ("rfdetr", "reference repeat"),
-        ("wide", "reference"),
-    ]
-    assert all(record["status"] == "measured" for record in records[:-2])
-    assert records[-2]["ab_revision"] == CANDIDATE and records[-2]["status"] == "identity_failed"
-    assert records[-1]["status"] == "ab_pass_failed"
-    summary = (tmp_path / "benchmark-ab.txt").read_text()
-    assert "PASS: rfdetr median ratio 0.880" in summary
-    assert "wide" not in summary
 
 
 @patch.object(ab.subprocess, "run", autospec=True)

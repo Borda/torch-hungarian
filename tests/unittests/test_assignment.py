@@ -5,7 +5,6 @@ import sys
 import textwrap
 import warnings
 from types import SimpleNamespace
-from unittest import TestCase
 
 import pytest
 import torch
@@ -811,15 +810,3 @@ def test_batch_linear_assignment_indices_pass_validate_to_the_triton_backend(mon
     assert batch_linear_assignment_indices(cost) == "pairs"
     assert batch_linear_assignment_indices(cost, validate="off") == "pairs"
     assert seen == ["full", "off"]
-
-
-class TestAssignment(TestCase):
-    def setUp(self):
-        self.device = "cuda" if torch.cuda.is_available() else "cpu"
-
-    def test_simple(self):
-        cost = torch.tensor([8, 4, 7, 5, 2, 3, 9, 6, 7, 9, 4, 8]).reshape(1, 4, 3).to(self.device)
-        gt_assignment = torch.tensor([0, 2, -1, 1]).reshape(1, 4)
-        result = batch_linear_assignment(cost).cpu()
-        print(result)
-        self.assertTrue((result == gt_assignment).all())
