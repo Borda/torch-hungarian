@@ -3,7 +3,7 @@ BENCHMARK_ARGS ?=
 # Set to 1 to let install-rfdetr run on a platform other than Linux.
 RFDETR_ANY_PLATFORM ?=
 
-.PHONY: help install install-legacy install-dev install-rfdetr check-rfdetr test test-rfdetr benchmark benchmark-evidence benchmark-rfdetr benchmark-wide benchmark-readme validate validate-cpu validate-gpu validate-gpu-multi clean
+.PHONY: help install install-legacy install-dev install-rfdetr check-rfdetr test test-rfdetr benchmark validate validate-cpu validate-gpu validate-gpu-multi clean
 
 help:
 	@echo "install      editable pure-source install"
@@ -14,11 +14,8 @@ help:
 	@echo "             Linux only unless RFDETR_ANY_PLATFORM=1 is set"
 	@echo "test         run the unit tests (tests/unittests)"
 	@echo "test-rfdetr  run the RF-DETR integration tests; fails if rfdetr is missing"
-	@echo "benchmark    run SciPy and available GPU benchmark comparisons"
-	@echo "benchmark-evidence record paired Triton validation, memory, and isolated cold evidence"
-	@echo "benchmark-rfdetr RF-DETR training shapes, with validation-off solver time"
-	@echo "benchmark-wide wide and square shapes, with validation-off solver time"
-	@echo "benchmark-readme the batch-208 shapes of the README performance table, five process rounds"
+	@echo "benchmark    run SciPy and available GPU benchmark comparisons;"
+	@echo "             BENCHMARK_ARGS=\"--preset rfdetr\" selects a workload (rfdetr, wide, readme)"
 	@echo "validate-cpu install-dev and test - runs anywhere"
 	@echo "validate-gpu GPU test and metadata lane - skips cleanly without a CUDA device"
 	@echo "validate-gpu-multi two-GPU compiled Triton acceptance - fails unless two eligible GPUs are visible"
@@ -80,34 +77,17 @@ test-rfdetr: check-rfdetr
 # A current package must run Triton on every row the public call sends to the GPU.
 # Batches it deliberately solves with SciPy on the host, such as a single problem,
 # are recorded as scipy_host_routed, which the triton expectation accepts.
+# The version probe runs outside the checkout, so no package metadata in the working tree can answer it.
 benchmark:
 	@set -e; \
-	benchmark_dir=$$(mktemp -d); \
-	trap 'rm -rf "$$benchmark_dir"' EXIT; \
-	cp benchmarks/benchmark.py "$$benchmark_dir/benchmark.py"; \
-	package_version=$$(cd "$$benchmark_dir" && $(PYTHON) -c "import importlib.metadata as m; installed = {d.metadata['Name']: d.version for d in m.distributions()}; print(installed.get('torch-hungarian') or installed.get('torch-linear-assignment') or '')"); \
+	probe_dir=$$(mktemp -d); \
+	trap 'rm -rf "$$probe_dir"' EXIT; \
+	package_version=$$(cd "$$probe_dir" && $(PYTHON) -c "import importlib.metadata as m; installed = {d.metadata['Name']: d.version for d in m.distributions()}; print(installed.get('torch-hungarian') or installed.get('torch-linear-assignment') or '')"); \
 	if [ "$$package_version" = "0.0.6" ]; then expected_implementation=legacy_cuda; else expected_implementation=triton; fi; \
-	TLA_BENCHMARK_SOURCE_PATH="$(CURDIR)/benchmarks/benchmark.py" \
-	TLA_BENCHMARK_GIT_REVISION="$$(git rev-parse HEAD)" \
-	env -u CUDA_LAUNCH_BLOCKING $(PYTHON) "$$benchmark_dir/benchmark.py" \
+	env -u CUDA_LAUNCH_BLOCKING $(PYTHON) benchmarks/benchmark.py \
 		--expect-package-version "$$package_version" \
 		--expect-implementation "$$expected_implementation" \
 		$(BENCHMARK_ARGS)
-
-benchmark-evidence:
-	$(MAKE) benchmark BENCHMARK_ARGS="--backends scipy,triton --workers 300 --tasks 100,300,600 --batches 208 --dtypes float32 --validation-modes off,nonfinite_only,infeasibility_flag_only,full --process-rounds 5 --backend-order alternate --warmup 3 --repetitions 30 --expect-implementation triton $(BENCHMARK_ARGS)"
-
-# Recorded baselines for kernel changes: the public call, the private Triton
-# backend with and without validation, and CUDA-event solver time per row.
-benchmark-rfdetr:
-	$(MAKE) benchmark BENCHMARK_ARGS="--preset rfdetr --backends scipy,public_cuda,triton --dtypes float32 $(BENCHMARK_ARGS)"
-
-benchmark-wide:
-	$(MAKE) benchmark BENCHMARK_ARGS="--preset wide --backends scipy,public_cuda,triton --dtypes float32 $(BENCHMARK_ARGS)"
-
-# Keep the rounds, warmup and repetitions in step with _PRESET_DEFAULT_ARGS in .modal/runner.py.
-benchmark-readme:
-	$(MAKE) benchmark BENCHMARK_ARGS="--preset readme --backends scipy,public_cuda,triton --dtypes float32 --process-rounds 5 --warmup 3 --repetitions 30 $(BENCHMARK_ARGS)"
 
 validate-cpu: test
 

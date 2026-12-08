@@ -141,7 +141,7 @@ BENCHMARK_PRESETS = ("rfdetr", "wide", "readme")
 
 #: Arguments a preset always runs with, placed before the caller's tuning so the caller can still
 #: override them. ``readme`` measures the README workloads in five fresh-process rounds with
-#: three warmup calls and thirty timed repetitions, the same as ``make benchmark-readme``.
+#: three warmup calls and thirty timed repetitions.
 _PRESET_DEFAULT_ARGS: dict[str, tuple[str, ...]] = {
     "readme": ("--process-rounds", "5", "--warmup", "3", "--repetitions", "30"),
 }
@@ -439,8 +439,7 @@ def run_benchmark(preset: str, benchmark_args: str = "", git_revision: str = "")
     """Run one benchmark preset on a Modal GPU and return its JSONL records.
 
     The benchmark compares SciPy, the public call and the private Triton backend
-    (all four validation modes, which the validation-overhead gate requires) in
-    fresh processes, and fails closed on any
+    (validation full and off) in fresh processes, and fails closed on any
     parity mismatch or incomplete case, so a zero return code is the evidence.
 
     Args:
@@ -476,9 +475,9 @@ def run_benchmark(preset: str, benchmark_args: str = "", git_revision: str = "")
     output = Path(REMOTE_PROJECT_DIR) / BENCHMARK_OUTPUT_DIR / f"benchmark-{preset}.jsonl"
     output.parent.mkdir(parents=True, exist_ok=True)
     extra_args = shlex.split(benchmark_args)
-    allowed = {"--process-rounds", "--warmup", "--repetitions", "--worker-timeout-seconds", "--cold-cache"}
+    allowed = {"--process-rounds", "--warmup", "--repetitions", "--worker-timeout-seconds"}
     if any(arg.split("=", 1)[0] not in allowed for arg in extra_args if arg.startswith("--")):
-        raise ValueError("benchmark arguments may only tune rounds, warmup, repetitions, timeout, and cold-cache state")
+        raise ValueError("benchmark arguments may only tune rounds, warmup, repetitions, and timeout")
     output.unlink(missing_ok=True)
     # A workload revision up to the release 0.1.0 keeps the script under tests/, so a dispatch of one still runs.
     script = (
