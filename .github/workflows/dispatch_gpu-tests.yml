@@ -9,15 +9,17 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: "Branch or commit SHA to test; its own Modal runner and modal dependency group are used, so it must be 6db5bdd or newer, or the run fails early"
+        description: "Revision to test; uses its .modal/runner.py and modal dependency group"
         required: false
         default: ""
       gpu:
-        description: "Modal GPU type only, such as L4 or H100; a device count suffix like L4:2 is rejected, use nb_devices. Compute capability 8.0+ only, so no T4. The L4 request also allows A10 and L40S when the tested revision has the current runner; a revision from before it requests only the named type"
+        description: "Modal GPU type. Set device counts with nb_devices"
         required: false
         default: "L4"
+        type: choice
+        options: ["L4", "A10", "L40S", "A100", "H100"]
       nb_devices:
-        description: "Optional JSON list of distinct positive device counts; blank selects the default for the tested revision; a revision without multi-device tests accepts only [1]"
+        description: "Optional JSON list of distinct positive device counts; defaults to [1, 2]"
         required: false
         default: ""
 

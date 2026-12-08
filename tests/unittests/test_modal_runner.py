@@ -45,8 +45,7 @@ def load_runner(monkeypatch: pytest.MonkeyPatch) -> Callable[..., ModuleType]:
     """
 
     def load(**environment: str) -> ModuleType:
-        for key in ("MODAL_GPU", "MODAL_GPU_FALLBACKS"):
-            monkeypatch.delenv(key, raising=False)
+        monkeypatch.delenv("MODAL_GPU", raising=False)
         for key, value in environment.items():
             monkeypatch.setenv(key, value)
         monkeypatch.setitem(sys.modules, "modal", SimpleNamespace(Image=MagicMock(), App=_StubApp))
@@ -122,7 +121,7 @@ def test_failed_revision_ab_exits_nonzero_and_keeps_its_tables(
         {"returncode": 3, "success": False, "pytest_output": "{}\n", "summary": "INCOMPLETE: wide\n", "device": "L4"}
     )
     with pytest.raises(SystemExit) as raised:
-        runner._dispatch_revision_ab("d" * 40, "")
+        runner.main(benchmark_preset="ab", ab_reference="d" * 40)
     assert raised.value.code == 3
     assert "INCOMPLETE: wide" in (tmp_path / "test-outputs" / "benchmark-ab.txt").read_text()
 
