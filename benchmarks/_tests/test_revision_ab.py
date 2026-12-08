@@ -575,37 +575,37 @@ def test_benchmark_script_finds_the_layout_of_each_revision(tmp_path: Path, pres
     assert ab.benchmark_script(tmp_path) == expected
 
 
-def test_run_preset_runs_a_revision_that_keeps_its_script_under_tests(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+@patch.object(ab, "_checkout_benchmark", lambda repo, run, lane: {})
+@patch.object(ab.subprocess, "Popen", autospec=True)
+def test_run_preset_runs_a_revision_that_keeps_its_script_under_tests(popen, tmp_path: Path) -> None:
     """A reference from before the move to the benchmarks directory is run from its own location."""
     (tmp_path / "tests").mkdir()
     (tmp_path / "tests/benchmark.py").write_text("")
-    monkeypatch.setattr(ab, "_checkout_benchmark", lambda repo, run, lane: {})
-    with patch.object(ab.subprocess, "Popen", autospec=True) as popen:
-        popen.return_value.__enter__.return_value.wait.return_value = 0
-        ab.run_preset(
-            tmp_path, ab.Run("reference", REFERENCE), "rfdetr", 3, tmp_path / "out.jsonl", lambda line: (line, None)
-        )
+    popen.return_value.__enter__.return_value.wait.return_value = 0
+    ab.run_preset(
+        tmp_path, ab.Run("reference", REFERENCE), "rfdetr", 3, tmp_path / "out.jsonl", lambda line: (line, None)
+    )
     assert popen.call_args.args[0][1] == "tests/benchmark.py"
 
 
-def test_run_preset_checks_out_the_revision_and_runs_from_its_own_source(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+@patch.dict(
+    os.environ,
+    {
+        "TLA_BENCHMARK_SOURCE_PATH": "/elsewhere",
+        "TLA_BENCHMARK_GIT_REVISION": "stale",
+        "TLA_BENCHMARK_CHECKOUT": "/foreign",
+    },
+)
+@patch.object(ab.subprocess, "run", autospec=True)
+@patch.object(ab.subprocess, "Popen", autospec=True)
+def test_run_preset_checks_out_the_revision_and_runs_from_its_own_source(popen, checkout, tmp_path: Path) -> None:
     """The benchmark must import the checkout's package, and no environment may point it elsewhere."""
-    calls = []
-    monkeypatch.setenv("TLA_BENCHMARK_SOURCE_PATH", "/elsewhere")
-    monkeypatch.setenv("TLA_BENCHMARK_GIT_REVISION", "stale")
-    monkeypatch.setenv("TLA_BENCHMARK_CHECKOUT", "/foreign")
-    monkeypatch.setattr(ab.subprocess, "run", lambda command, **kwargs: calls.append((command, kwargs)))
-    with patch.object(ab.subprocess, "Popen", autospec=True) as popen:
-        popen.return_value.__enter__.return_value.wait.return_value = 0
-        ab.run_preset(
-            tmp_path, ab.Run("candidate", CANDIDATE), "rfdetr", 3, tmp_path / "out.jsonl", lambda line: (line, None)
-        )
-    (checkout,) = calls
-    assert checkout[0][-3:] == ["-q", "--detach", CANDIDATE]
+    popen.return_value.__enter__.return_value.wait.return_value = 0
+    ab.run_preset(
+        tmp_path, ab.Run("candidate", CANDIDATE), "rfdetr", 3, tmp_path / "out.jsonl", lambda line: (line, None)
+    )
+    checkout.assert_called_once()
+    assert checkout.call_args.args[0][-3:] == ["-q", "--detach", CANDIDATE]
     (command,), kwargs = popen.call_args
     assert command == [
         sys.executable,
@@ -635,18 +635,17 @@ def test_run_preset_checks_out_the_revision_and_runs_from_its_own_source(
         pytest.param(0, b"0\n", None, id="zero"),
     ],
 )
+@patch.object(ab, "_checkout_benchmark", autospec=True)
+@patch.object(ab.subprocess, "run", autospec=True)
 def test_case_count_uses_candidate_cli_and_accepts_only_positive_integer(
-    tmp_path: Path, returncode: int, stdout: bytes, expected: int | None
+    runner, checkout, tmp_path: Path, returncode: int, stdout: bytes, expected: int | None
 ) -> None:
     """Probe with the same workload selectors and import environment as a measured pass."""
     candidate = ab.Run("candidate", CANDIDATE)
     environment = {"PYTHONPATH": str(tmp_path / "src")}
-    with (
-        patch.object(ab, "_checkout_benchmark", autospec=True, return_value=environment) as checkout,
-        patch.object(ab.subprocess, "run", autospec=True) as runner,
-    ):
-        runner.return_value = subprocess.CompletedProcess([], returncode, stdout=stdout)
-        assert ab._count_cases(tmp_path, candidate, "rfdetr", 3, has_count_option=True) == expected
+    checkout.return_value = environment
+    runner.return_value = subprocess.CompletedProcess([], returncode, stdout=stdout)
+    assert ab._count_cases(tmp_path, candidate, "rfdetr", 3, has_count_option=True) == expected
     checkout.assert_called_once_with(tmp_path, candidate, ab._ASSIGNMENT_LANE)
     assert runner.call_args.args[0] == [
         sys.executable,
@@ -662,7 +661,8 @@ def test_case_count_uses_candidate_cli_and_accepts_only_positive_integer(
     assert runner.call_args.kwargs["env"] is environment
 
 
-def test_case_count_runs_a_historical_matrix_without_measuring(tmp_path: Path) -> None:
+@patch.object(ab, "_checkout_benchmark", autospec=True)
+def test_case_count_runs_a_historical_matrix_without_measuring(checkout, tmp_path: Path) -> None:
     """A historical script uses its normal sibling imports without entering the main block."""
     script = tmp_path / "tests" / "benchmark.py"
     script.parent.mkdir()
@@ -681,13 +681,14 @@ def test_case_count_runs_a_historical_matrix_without_measuring(tmp_path: Path) -
         encoding="utf-8",
     )
     reference = ab.Run("reference", REFERENCE)
-    with patch.object(ab, "_checkout_benchmark", autospec=True, return_value=os.environ.copy()) as checkout:
-        assert ab._count_cases(tmp_path, reference, "wide", 3, has_count_option=False) == 12
+    checkout.return_value = os.environ.copy()
+    assert ab._count_cases(tmp_path, reference, "wide", 3, has_count_option=False) == 12
     checkout.assert_called_once_with(tmp_path, reference, ab._ASSIGNMENT_LANE)
 
 
+@patch.object(ab, "_checkout_benchmark", lambda repo, run, lane: os.environ.copy())
 def test_run_preset_forwards_both_streams_and_drains_stderr_on_failure(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capfd: pytest.CaptureFixture[str]
+    tmp_path: Path, capfd: pytest.CaptureFixture[str]
 ) -> None:
     """A historical child needs only its existing flags and its final diagnostics survive a failure."""
     script = tmp_path / "tests" / "benchmark.py"
@@ -700,7 +701,6 @@ def test_run_preset_forwards_both_streams_and_drains_stderr_on_failure(
         "raise SystemExit(7)\n",
         encoding="utf-8",
     )
-    monkeypatch.setattr(ab, "_checkout_benchmark", lambda repo, run, lane: os.environ.copy())
     run = ab.Run("reference", REFERENCE)
 
     def rewrite_stderr(line: str) -> tuple[str, int | None]:
@@ -716,8 +716,9 @@ def test_run_preset_forwards_both_streams_and_drains_stderr_on_failure(
     )
 
 
+@patch.object(ab, "_checkout_benchmark", lambda repo, run, lane: os.environ.copy())
 def test_run_preset_counts_a_historical_tqdm_bar_in_the_session_total(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capfd: pytest.CaptureFixture[str]
+    tmp_path: Path, capfd: pytest.CaptureFixture[str]
 ) -> None:
     """A revision that draws a tqdm bar on a pipe still advances the one running count, case by case."""
     script = tmp_path / "tests" / "benchmark.py"
@@ -728,7 +729,6 @@ def test_run_preset_counts_a_historical_tqdm_bar_in_the_session_total(
         "    pass\n",
         encoding="utf-8",
     )
-    monkeypatch.setattr(ab, "_checkout_benchmark", lambda repo, run, lane: os.environ.copy())
     run = ab.Run("reference", REFERENCE)
 
     def rewrite_stderr(line: str) -> tuple[str, int | None]:
@@ -964,8 +964,10 @@ def _main(tmp_path: Path, presets: str, *extra_args: str) -> int:
     )
 
 
+@patch.dict(os.environ, {"TLA_BENCHMARK_CHECKOUT": "/foreign"})
+@patch.object(ab.subprocess, "Popen", autospec=True)
 def test_main_counts_and_measures_indices_with_shared_harness(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    popen, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """Count and time each revision with the shared harness, and label the resulting table."""
     harness = Path(ab.__file__).with_name("benchmark.py").resolve()
@@ -978,7 +980,6 @@ def test_main_counts_and_measures_indices_with_shared_harness(
         "--dtypes=float32",
         "--process-rounds=3",
     ]
-    monkeypatch.setenv("TLA_BENCHMARK_CHECKOUT", "/foreign")
     revision = ""
     counted = []
     measured = []
@@ -998,38 +999,37 @@ def test_main_counts_and_measures_indices_with_shared_harness(
             counted.append(revision)
         return subprocess.CompletedProcess(command, 0, stdout=b"12\n")
 
-    with patch.object(ab.subprocess, "Popen", autospec=True) as popen:
-        child = popen.return_value.__enter__.return_value
-        child.wait.return_value = 0
+    child = popen.return_value.__enter__.return_value
+    child.wait.return_value = 0
 
-        def measure(command, *, cwd, env, **kwargs):
-            assert command[:-1] == [*options, "--expect-implementation=triton", "--label=revision-ab"]
-            assert env["TLA_BENCHMARK_CHECKOUT"] == str(cwd)
-            assert env["PYTHONPATH"].split(os.pathsep)[0] == str(cwd / "src")
-            output = Path(command[-1].removeprefix("--output="))
-            median = 0.88 if revision == CANDIDATE else 1.0
-            records = [
-                _record(
-                    cwd.resolve(),
-                    revision,
-                    shape,
-                    round_,
-                    median,
-                    benchmark_path=harness,
-                    backend="public_indices",
-                    validation_mode="off",
-                )
-                for shape in sorted(ab.PRESET_SHAPES["wide"])
-                for round_ in range(ROUNDS)
-            ]
-            _write(output, records)
-            child.stderr.__iter__.return_value = iter(["Benchmark cases: 12/12\n"])
-            measured.append(revision)
-            return popen.return_value
+    def measure(command, *, cwd, env, **kwargs):
+        assert command[:-1] == [*options, "--expect-implementation=triton", "--label=revision-ab"]
+        assert env["TLA_BENCHMARK_CHECKOUT"] == str(cwd)
+        assert env["PYTHONPATH"].split(os.pathsep)[0] == str(cwd / "src")
+        output = Path(command[-1].removeprefix("--output="))
+        median = 0.88 if revision == CANDIDATE else 1.0
+        records = [
+            _record(
+                cwd.resolve(),
+                revision,
+                shape,
+                round_,
+                median,
+                benchmark_path=harness,
+                backend="public_indices",
+                validation_mode="off",
+            )
+            for shape in sorted(ab.PRESET_SHAPES["wide"])
+            for round_ in range(ROUNDS)
+        ]
+        _write(output, records)
+        child.stderr.__iter__.return_value = iter(["Benchmark cases: 12/12\n"])
+        measured.append(revision)
+        return popen.return_value
 
-        monkeypatch.setattr(ab.subprocess, "run", run)
-        popen.side_effect = measure
-        assert _main(tmp_path, "wide", "--gain-presets=wide", "--call=indices", "--validate=off") == 0
+    monkeypatch.setattr(ab.subprocess, "run", run)
+    popen.side_effect = measure
+    assert _main(tmp_path, "wide", "--gain-presets=wide", "--call=indices", "--validate=off") == 0
     assert counted == [REFERENCE, CANDIDATE]
     assert measured == [REFERENCE, CANDIDATE, REFERENCE]
     stdout = capsys.readouterr().out
@@ -1038,8 +1038,9 @@ def test_main_counts_and_measures_indices_with_shared_harness(
     assert "PASS: wide median ratio 0.880" in stdout
 
 
+@patch.object(ab.subprocess, "Popen", autospec=True)
 def test_main_refuses_revision_without_indices_function_before_counting(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    popen, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """An old candidate fails preflight even if its source mentions the function name."""
 
@@ -1058,10 +1059,7 @@ def test_main_refuses_revision_without_indices_function_before_counting(
             source.write_text(definition, encoding="utf-8")
 
     monkeypatch.setattr(ab.subprocess, "run", run)
-    with (
-        patch.object(ab.subprocess, "Popen", autospec=True) as popen,
-        pytest.raises(ValueError, match=rf"{CANDIDATE}.*batch_linear_assignment_indices"),
-    ):
+    with pytest.raises(ValueError, match=rf"{CANDIDATE}.*batch_linear_assignment_indices"):
         _main(tmp_path, "rfdetr", "--call=indices")
     popen.assert_not_called()
 
@@ -1121,6 +1119,8 @@ _RFDETR_SHAPES = sorted(ab.PRESET_SHAPES["rfdetr"])
         ),
     ],
 )
+@patch.object(ab.subprocess, "run", lambda command, **kwargs: subprocess.CompletedProcess(command, 0, ""))
+@patch.object(ab, "check_benchmark_compatibility", lambda repo, run, presets, *, lane: run.revision == CANDIDATE)
 def test_main_numbers_the_flat_session_and_keeps_verdict_output(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1155,10 +1155,6 @@ def test_main_numbers_the_flat_session_and_keeps_verdict_output(
         sys.stderr.write(line)
         return completed
 
-    monkeypatch.setattr(ab.subprocess, "run", lambda command, **kwargs: subprocess.CompletedProcess(command, 0, ""))
-    monkeypatch.setattr(
-        ab, "check_benchmark_compatibility", lambda repo, run, presets, *, lane: run.revision == CANDIDATE
-    )
     monkeypatch.setattr(ab, "_count_cases", count_cases)
     monkeypatch.setattr(ab, "run_preset", run_preset)
     assert _main(tmp_path, "rfdetr,wide") == exit_code
