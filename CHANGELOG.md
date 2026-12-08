@@ -4,6 +4,7 @@
 
 ### Changed
 
+- Run the Triton row pre-pass as a runtime loop at every size, so the first-call compile time no longer grows with the smaller side of the cost matrix. At 60 rows the first call fell from 8.3 s to 2.7 s on L4, 6.5 s to 2.1 s on A100 and 4.0 s to 1.2 s on H100.
 - Write the backend name of an unmeasured GPU benchmark record as a code span in the pull request comment and the run summary, so a name such as `_foo_` is not rendered as italics.
 - Accept same-session A/B references from v0.3.0 on only, print a pass header in place of the running case count, and print verdict ratios and limits with four decimals.
 - Take the totals in the GPU test comment only from pytest's JUnit report. The Modal runner writes them to `test-outputs/pytest-totals.txt` and the test workflow uploads that file with the log. A leg without the file is reported as a warning instead of reading a totals line from the log text, which a test could print.
