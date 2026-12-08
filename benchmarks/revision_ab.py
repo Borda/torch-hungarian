@@ -1,28 +1,26 @@
-"""Compare one revision's warm benchmark medians with a reference revision in a single GPU session.
+"""Compare warm benchmark medians against a reference revision in one GPU session.
 
-A speed comparison is only valid when both revisions ran on the same host, one after another, with a
-repeat of the reference to show the drift. This script clones the repository, checks out the reference,
-the candidate and the reference again, runs the benchmark presets for each in fresh processes, checks
-every record's provenance and exact SciPy parity, and prints the per-shape ratios with a gate verdict.
-
-The measured call is the public call with full validation, because it is what every user gets without
-a code change. A ratio below 1.0 means the candidate is faster than the reference.
+Purpose: Compare revisions on the same host, with a repeat of the reference to show drift.
+Scope: Clone the repository and measure each pass in fresh processes. By default, measure
+    ``batch_linear_assignment`` with full validation using each revision's own script. With
+    ``--call indices``, measure ``batch_linear_assignment_indices`` with the adjacent benchmark script
+    and each revision's package source. Use ``--validate off`` to skip host validation readback and error reporting.
 
 Usage:
     python benchmarks/revision_ab.py --reference <sha> --candidate <sha>
-    python benchmarks/revision_ab.py --reference <sha> --candidate <sha> --presets rfdetr --process-rounds 3
-
-The Modal lane runs this inside one container: ``modal run .modal/runner.py --benchmark-preset ab
---ab-reference <sha>``.
-
-The exit code is 0 whenever every comparison has a PASS or FAIL verdict, because a FAIL is a measured
-result. An INCOMPLETE verdict exits with :data:`INCOMPLETE_EXIT_CODE`, after the tables are written, and
-invalid evidence or a failed subprocess stops the run with an error.
+    python benchmarks/revision_ab.py --reference <sha> --candidate <sha> --call indices --validate off
+Outputs: Write JSONL evidence and print and save per-shape warm time ratios and verdicts. A ratio below
+    1.0 means the candidate is faster than the reference.
+Failure: Exit zero for measured PASS and FAIL verdicts. Exit with :data:`INCOMPLETE_EXIT_CODE` after
+    writing tables for incomplete coverage. Reject incompatible revisions, unexpected provenance,
+    failed SciPy parity, or a failed subprocess.
+Used by: The Modal ``ab`` preset runs this script inside one container.
 """
 
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import math
 import os
@@ -60,10 +58,6 @@ PRESET_SHAPES: dict[str, frozenset[tuple[int, int, int]]] = {
     "wide": frozenset({(208, 300, 300), (208, 300, 600), (208, 512, 512), (832, 300, 60)}),
 }
 
-#: The lane that is compared: the public call with full validation.
-BACKEND = "public_cuda"
-VALIDATION = "full"
-
 #: Exit code when a comparison lacks full matched shape coverage, so the run cannot support a verdict.
 #: It differs from 1 (an uncaught error) and 2 (a command-line error).
 INCOMPLETE_EXIT_CODE = 3
@@ -81,7 +75,7 @@ _CHECKED_MODE_VALIDATION_LABEL = "checked-mode validation outside the kernel"
 _AGGREGATE_REL_TOL = 1e-9
 
 #: Environment variables that would point the harness at another checkout or revision.
-_FOREIGN_ENVIRONMENT = ("TLA_BENCHMARK_SOURCE_PATH", "TLA_BENCHMARK_GIT_REVISION")
+_FOREIGN_ENVIRONMENT = ("TLA_BENCHMARK_SOURCE_PATH", "TLA_BENCHMARK_GIT_REVISION", "TLA_BENCHMARK_CHECKOUT")
 
 #: The current layout and the location used by compatible historical revisions.
 _BENCHMARK_SCRIPTS = ("benchmarks/benchmark.py", "tests/benchmark.py")
@@ -108,6 +102,21 @@ def benchmark_script(repo: Path) -> str:
         The first of the known locations that exists, or the current one when none does.
     """
     return next((script for script in _BENCHMARK_SCRIPTS if (repo / script).is_file()), _BENCHMARK_SCRIPTS[0])
+
+
+class BenchmarkLane(NamedTuple):
+    """The backend, validation mode, and optional shared script for the whole session."""
+
+    backend: str
+    validation: str
+    harness: Path | None = None
+
+    def script(self, repo: Path) -> str:
+        """Return the shared script path or the revision's own checkout-relative script."""
+        return benchmark_script(repo) if self.harness is None else str(self.harness)
+
+
+_ASSIGNMENT_LANE = BenchmarkLane("public_cuda", "full")
 
 
 class Run(NamedTuple):
@@ -137,8 +146,8 @@ def _is_positive_time(value: object) -> bool:
     return type(value) in (int, float) and math.isfinite(value) and value > 0
 
 
-def _check_record(record: object, revision: str, repo: Path, rounds: int, path: Path) -> None:
-    """Raise unless one benchmark record is a clean, exact, isolated measurement of ``revision``."""
+def _check_record(record: object, revision: str, repo: Path, rounds: int, path: Path, lane: BenchmarkLane) -> None:
+    """Raise unless a record is a clean, exact, isolated measurement of the revision and lane."""
     if not isinstance(record, dict) or record.get("record_type") != "case" or record.get("status") != "measured":
         raise ValueError(f"Non-measured record in {path}")
     source = record["run_metadata"]["source"]
@@ -146,11 +155,11 @@ def _check_record(record: object, revision: str, repo: Path, rounds: int, path: 
     checks = {
         "revision": source["benchmark_git_revision"] == revision,
         "label": record["run_label"] == RUN_LABEL,
-        "lane": (record["backend"], record["validation_mode"]) == (BACKEND, VALIDATION),
+        "lane": (record["backend"], record["validation_mode"]) == (lane.backend, lane.validation),
         "dtype": record["input_dtype"] == "float32",
         "isolation": record["process_isolated"] is True,
         "clean checkout": source["benchmark_git_dirty"] == "clean",
-        "benchmark path": Path(source["benchmark_path"]) == (repo / benchmark_script(repo)).resolve(),
+        "benchmark path": Path(source["benchmark_path"]) == (repo / lane.script(repo)).resolve(),
         "package origin": Path(source["assignment_module_origin"]) == (repo / _PACKAGE_SOURCE).resolve(),
         "implementation": record.get("implementation") == "triton",
         "parity": record["parity"].get("exact") is True,
@@ -200,14 +209,17 @@ def _check_aggregates(records: list[dict], path: Path) -> None:
             )
 
 
-def validated_records(path: Path, revision: str, repo: Path, rounds: int) -> list[dict]:
+def validated_records(
+    path: Path, revision: str, repo: Path, rounds: int, *, lane: BenchmarkLane = _ASSIGNMENT_LANE
+) -> list[dict]:
     """Read a benchmark result and refuse it unless every case has all rounds from the expected checkout.
 
     Args:
-        path: JSONL file written by the checkout's benchmark script.
+        path: JSONL file written by the lane's benchmark script.
         revision: Full commit the records must be bound to.
-        repo: Checkout the benchmark and the package must have been imported from.
+        repo: Checkout the package must have been imported from.
         rounds: Number of fresh-process rounds every case must have.
+        lane: Backend, validation mode, and script the records must match.
 
     Returns:
         The parsed records.
@@ -221,7 +233,7 @@ def validated_records(path: Path, revision: str, repo: Path, rounds: int) -> lis
         raise ValueError(f"No records in {path}")
     seen: set[tuple[Shape, int]] = set()
     for record in records:
-        _check_record(record, revision, repo, rounds, path)
+        _check_record(record, revision, repo, rounds, path, lane)
         key = (shape_of(record), record["process_round"])
         if key in seen:
             raise ValueError(f"Duplicate case round in {path}: {key}")
@@ -429,10 +441,13 @@ def format_comparison(
     guard: float,
     gain_presets: tuple[str, ...] = DEFAULT_GAIN_PRESETS,
     median_guard: float = DEFAULT_MEDIAN_GUARD,
+    *,
+    lane: BenchmarkLane = _ASSIGNMENT_LANE,
 ) -> str:
     """Render one preset's per-shape ratios, the summary line and the verdict as plain text."""
     which = "" if comparison.label == "candidate" else f" ({comparison.label})"
-    lines = [f"Preset {comparison.preset}{which}, {BACKEND}/{VALIDATION}: median warm time, ratio to the reference", ""]
+    lane_label = f"{lane.backend}/{lane.validation}"
+    lines = [f"Preset {comparison.preset}{which}, {lane_label}: median warm time, ratio to the reference", ""]
     lines.append(f"{'batch x workers x tasks':<26}{'candidate':>11}{'repeat':>9}")
     for shape in sorted(comparison.candidate):
         label = " x ".join(str(part) for part in shape)
@@ -453,17 +468,39 @@ def format_comparison(
     return "\n".join(lines)
 
 
-def _checkout_benchmark(repo: Path, run: Run) -> dict[str, str]:
-    """Select the immutable revision and make its package the first import source."""
+def _checkout_benchmark(repo: Path, run: Run, lane: BenchmarkLane = _ASSIGNMENT_LANE) -> dict[str, str]:
+    """Select the revision, prioritizing its package imports and binding shared-harness provenance to it."""
     subprocess.run(["git", "-C", str(repo), "checkout", "-q", "--detach", run.revision], check=True)
     environment = {key: value for key, value in os.environ.items() if key not in _FOREIGN_ENVIRONMENT}
     environment["PYTHONPATH"] = os.pathsep.join(filter(None, [str(repo / "src"), environment.get("PYTHONPATH", "")]))
+    if lane.harness is not None:
+        environment["TLA_BENCHMARK_CHECKOUT"] = str(repo)
     return environment
 
 
-def check_benchmark_compatibility(repo: Path, run: Run, presets: list[str]) -> bool:
-    """Check the measurement CLI and report whether it supports counting cases."""
-    environment = _checkout_benchmark(repo, run)
+def _check_indices_function(repo: Path, run: Run) -> None:
+    """Require the indices function in the revision source without importing the package."""
+    source = repo / _PACKAGE_SOURCE
+    expected = "batch_linear_assignment_indices"
+    prefix = (
+        f"{run.label} {run.revision} has an incompatible benchmark: expected {expected} in {_PACKAGE_SOURCE.as_posix()}"
+    )
+    try:
+        definitions = ast.parse(source.read_bytes(), filename=str(source)).body
+    except (OSError, SyntaxError) as error:
+        raise ValueError(f"{prefix}: {error}") from error
+    if not any(isinstance(node, ast.FunctionDef) and node.name == expected for node in definitions):
+        raise ValueError(prefix)
+
+
+def check_benchmark_compatibility(
+    repo: Path, run: Run, presets: list[str], *, lane: BenchmarkLane = _ASSIGNMENT_LANE
+) -> bool:
+    """Check the lane's requirements and report whether its script supports counting cases."""
+    environment = _checkout_benchmark(repo, run, lane)
+    if lane.harness is not None:
+        _check_indices_function(repo, run)
+        return True
     script = benchmark_script(repo)
     prefix = f"{run.label} {run.revision} has an incompatible benchmark"
     if not (repo / script).is_file() or not (repo / _PACKAGE_SOURCE).is_file():
@@ -492,22 +529,24 @@ def check_benchmark_compatibility(repo: Path, run: Run, presets: list[str]) -> b
     return "--count-cases" in available
 
 
-def _preset_options(preset: str, rounds: int) -> list[str]:
+def _preset_options(preset: str, rounds: int, lane: BenchmarkLane) -> list[str]:
     """Use the same case selectors for the count probe and the measured pass."""
     return [
         f"--preset={preset}",
-        f"--backends={BACKEND}",
-        f"--validation-modes={VALIDATION}",
+        f"--backends={lane.backend}",
+        f"--validation-modes={lane.validation}",
         "--dtypes=float32",
         f"--process-rounds={rounds}",
     ]
 
 
-def _count_cases(repo: Path, run: Run, preset: str, rounds: int, *, has_count_option: bool) -> int | None:
+def _count_cases(
+    repo: Path, run: Run, preset: str, rounds: int, *, has_count_option: bool, lane: BenchmarkLane = _ASSIGNMENT_LANE
+) -> int | None:
     """Count a revision's workload without launching its measurement loop."""
     try:
-        environment = _checkout_benchmark(repo, run)
-        script = benchmark_script(repo)
+        environment = _checkout_benchmark(repo, run, lane)
+        script = lane.script(repo)
         command = [script, "--count-cases"]
         if not has_count_option:
             # Older revisions expose the case matrix but only run measurements from the script entry point.
@@ -524,7 +563,7 @@ def _count_cases(repo: Path, run: Run, preset: str, rounds: int, *, has_count_op
                 script,
             ]
         result = subprocess.run(
-            [sys.executable, *command, *_preset_options(preset, rounds)],
+            [sys.executable, *command, *_preset_options(preset, rounds, lane)],
             cwd=repo,
             env=environment,
             capture_output=True,
@@ -571,8 +610,10 @@ def run_preset(
     rounds: int,
     output: Path,
     rewrite_stderr: Callable[[str], tuple[str, int | None]],
+    *,
+    lane: BenchmarkLane = _ASSIGNMENT_LANE,
 ) -> int | None:
-    """Measure one preset from its own checkout and stream the child's diagnostics.
+    """Measure one preset with the lane's script and the revision's package, streaming diagnostics.
 
     Returns:
         The last completion count reported by the child, if present.
@@ -585,11 +626,11 @@ def run_preset(
 
             run_preset(repo, run, "rfdetr", 3, output, lambda line: (line, None))
     """
-    environment = _checkout_benchmark(repo, run)
+    environment = _checkout_benchmark(repo, run, lane)
     command = [
         sys.executable,
-        benchmark_script(repo),
-        *_preset_options(preset, rounds),
+        lane.script(repo),
+        *_preset_options(preset, rounds, lane),
         "--expect-implementation=triton",
         f"--label={RUN_LABEL}",
         f"--output={output}",
@@ -667,11 +708,35 @@ def _gain_presets_error(gain_presets: tuple[str, ...], presets: tuple[str, ...])
     return message
 
 
+def _parse_gain_presets(parser: argparse.ArgumentParser, selection: str, presets: tuple[str, ...]) -> tuple[str, ...]:
+    """Validate the gain requirements against the selected workloads."""
+    if selection == "none":
+        return ()
+    gain_presets = tuple(filter(None, selection.split(",")))
+    if "none" in gain_presets:
+        parser.error("--gain-presets=none must be used alone")
+    if not gain_presets:
+        parser.error("--gain-presets must name at least one preset")
+    if unsupported := sorted(set(gain_presets) - set(PRESET_SHAPES)):
+        parser.error(f"--gain-presets accepts only {', '.join(PRESET_SHAPES)}; unsupported: {', '.join(unsupported)}")
+    if len(set(gain_presets)) != len(gain_presets):
+        parser.error("--gain-presets names a preset more than once")
+    if error := _gain_presets_error(gain_presets, presets):
+        parser.error(error)
+    return gain_presets
+
+
 def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse the command line."""
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--reference", required=True, help="full commit of the revision to compare against")
     parser.add_argument("--candidate", required=True, help="full commit of the revision under test")
+    parser.add_argument(
+        "--call", choices=("assignment", "indices"), default="assignment", help="public call to measure"
+    )
+    parser.add_argument(
+        "--validate", choices=("full", "off"), default="full", help="validation mode for the public call"
+    )
     parser.add_argument(
         "--extra-candidates",
         default="",
@@ -710,6 +775,8 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--repo-url", default=REPO_URL)
     parser.add_argument("--output-dir", type=Path, default=Path("test-outputs"))
     arguments = parser.parse_args(argv)
+    if arguments.validate == "off" and arguments.call != "indices":
+        parser.error("--validate off requires --call indices")
     if len(arguments.reference) != 40 or len(arguments.candidate) != 40:
         parser.error("--reference and --candidate must be full 40-character commits")
     arguments.extra_candidates = tuple(filter(None, arguments.extra_candidates.split(",")))
@@ -723,21 +790,39 @@ def parse_arguments(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error(f"--presets accepts only {', '.join(PRESET_SHAPES)}; unsupported: {', '.join(unsupported)}")
     if len(set(arguments.presets)) != len(arguments.presets):
         parser.error("--presets names a preset more than once")
-    gain_presets = tuple(filter(None, arguments.gain_presets.split(",")))
-    if arguments.gain_presets == "none":
-        gain_presets = ()
-    elif "none" in gain_presets:
-        parser.error("--gain-presets=none must be used alone")
-    elif not gain_presets:
-        parser.error("--gain-presets must name at least one preset")
-    if unsupported := sorted(set(gain_presets) - set(PRESET_SHAPES)):
-        parser.error(f"--gain-presets accepts only {', '.join(PRESET_SHAPES)}; unsupported: {', '.join(unsupported)}")
-    if len(set(gain_presets)) != len(gain_presets):
-        parser.error("--gain-presets names a preset more than once")
-    if error := _gain_presets_error(gain_presets, arguments.presets):
-        parser.error(error)
-    arguments.gain_presets = gain_presets
+    arguments.gain_presets = _parse_gain_presets(parser, arguments.gain_presets, arguments.presets)
     return arguments
+
+
+def _prepare_case_counts(
+    repo: Path,
+    runs: list[Run],
+    presets: list[str],
+    passes: list[tuple[str, int, Run]],
+    rounds: int,
+    lane: BenchmarkLane,
+) -> dict[tuple[str, str], int]:
+    """Preflight every revision and count its workload before any measurements start."""
+    count_options = {}
+    for run in runs:
+        if run.revision not in count_options:
+            count_options[run.revision] = check_benchmark_compatibility(repo, run, presets, lane=lane)
+    candidate = runs[1]
+    if not count_options[candidate.revision]:
+        raise ValueError(f"the candidate benchmark at {candidate.revision} must support --count-cases")
+
+    case_counts = {}
+    for preset, _, run in passes:
+        key = preset, run.revision
+        if key in case_counts:
+            continue
+        has_count_option = count_options[run.revision]
+        count = _count_cases(repo, run, preset, rounds, has_count_option=has_count_option, lane=lane)
+        if count is None:
+            method = "--count-cases" if has_count_option else "historical case enumeration"
+            raise ValueError(f"the {run.label} benchmark at {run.revision} cannot count {preset} cases using {method}")
+        case_counts[key] = count
+    return case_counts
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -753,6 +838,9 @@ def main(argv: list[str] | None = None) -> int:
             python benchmarks/revision_ab.py --reference <sha> --candidate <sha>
     """
     arguments = parse_arguments(argv)
+    lane = _ASSIGNMENT_LANE
+    if arguments.call == "indices":
+        lane = BenchmarkLane("public_indices", arguments.validate, Path(__file__).with_name("benchmark.py").resolve())
     runs = build_runs(arguments.reference, arguments.candidate, arguments.extra_candidates)
     presets = list(arguments.presets)
     arguments.output_dir.mkdir(parents=True, exist_ok=True)
@@ -766,29 +854,8 @@ def main(argv: list[str] | None = None) -> int:
         directory = Path(scratch)
         repo = directory / "repo"
         subprocess.run(["git", "clone", "-q", arguments.repo_url, str(repo)], check=True)
-        count_options = {}
-        for run in runs:
-            if run.revision not in count_options:
-                count_options[run.revision] = check_benchmark_compatibility(repo, run, presets)
-        candidate = runs[1]
-        if not count_options[candidate.revision]:
-            raise ValueError(f"the candidate benchmark at {candidate.revision} must support --count-cases")
-
         passes = _build_passes(presets, runs)
-        case_counts = {}
-        for preset, _, run in passes:
-            key = preset, run.revision
-            if key in case_counts:
-                continue
-            count = _count_cases(
-                repo, run, preset, arguments.process_rounds, has_count_option=count_options[run.revision]
-            )
-            if count is None:
-                method = "--count-cases" if count_options[run.revision] else "historical case enumeration"
-                raise ValueError(
-                    f"the {run.label} benchmark at {run.revision} cannot count {preset} cases using {method}"
-                )
-            case_counts[key] = count
+        case_counts = _prepare_case_counts(repo, runs, presets, passes, arguments.process_rounds, lane)
         total_cases = sum(case_counts[preset, run.revision] for preset, _, run in passes)
         completed_before = 0
         preset_records = []
@@ -805,11 +872,11 @@ def main(argv: list[str] | None = None) -> int:
                 total_cases=total_cases,
             )
             try:
-                completed = run_preset(repo, run, preset, arguments.process_rounds, output, rewrite_stderr)
+                completed = run_preset(repo, run, preset, arguments.process_rounds, output, rewrite_stderr, lane=lane)
                 # The probe and the child's progress both count case matrix entries across all rounds.
                 if completed is not None and completed != expected_cases:
                     raise ValueError(f"{preset} ({run.label}): expected {expected_cases} cases, reported {completed}")
-                records = validated_records(output, run.revision, repo, arguments.process_rounds)
+                records = validated_records(output, run.revision, repo, arguments.process_rounds, lane=lane)
             except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
                 _archive_pass(combined, output, run, preset, error)
                 raise
@@ -833,6 +900,7 @@ def main(argv: list[str] | None = None) -> int:
                         arguments.guard,
                         arguments.gain_presets,
                         arguments.median_guard,
+                        lane=lane,
                     )
                 )
                 if not is_complete(comparison):

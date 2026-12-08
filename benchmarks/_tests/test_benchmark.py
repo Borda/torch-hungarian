@@ -13,6 +13,7 @@ import weakref
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -41,6 +42,7 @@ def test_benchmark_import_requires_only_public_package_api(monkeypatch: pytest.M
     for name in (
         "_load_triton_backend",
         "batch_linear_assignment_cpu",
+        "batch_linear_assignment_indices",
     ):
         monkeypatch.delattr(assignment_module, name, raising=False)
 
@@ -71,6 +73,45 @@ def test_arguments_preserve_an_optional_package_run_label(monkeypatch: pytest.Mo
     arguments = benchmark._arguments()
 
     assert arguments.label == "pypi-0.0.6"
+
+
+@pytest.mark.parametrize(
+    ("backend", "expected"),
+    [
+        pytest.param("public_indices", ["off", "full"], id="public-pair-modes"),
+        pytest.param("triton", ["off", "nonfinite_only", "full"], id="private-triton-modes"),
+        pytest.param("scipy", ["full"], id="scipy-full"),
+        pytest.param("public_cuda", ["full"], id="public-cuda-full"),
+    ],
+)
+def test_backend_selects_supported_validation_modes(
+    monkeypatch: pytest.MonkeyPatch, backend: str, expected: list[str]
+) -> None:
+    """Keep requested validation modes in order for each selected backend."""
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["benchmark.py", "--backends", backend, "--validation-modes", "off,nonfinite_only,full"],
+    )
+
+    arguments = benchmark._arguments()
+
+    assert benchmark._validation_modes(backend, arguments.validation_modes) == expected
+
+
+@patch.object(
+    sys,
+    "argv",
+    ["benchmark.py", "--backends", "triton,public_indices", "--validation-modes", "infeasibility_flag_only"],
+)
+def test_arguments_reject_public_indices_without_supported_validation_mode(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Reject configurations that would silently omit the public pairs lane."""
+    with pytest.raises(SystemExit, match="2"):
+        benchmark._arguments()
+
+    assert "public_indices requires --validation-modes to include full or off" in capsys.readouterr().err
 
 
 def test_cpu_device_metadata_and_versions_identify_the_installed_package() -> None:
@@ -130,6 +171,33 @@ def test_source_metadata_accepts_original_path_and_revision_from_copied_runner(
     assert source["benchmark_git_dirty"] == "clean"
 
 
+@patch.dict(os.environ, {"TLA_BENCHMARK_GIT_REVISION": "runner-revision"})
+def test_source_metadata_reads_git_from_measured_checkout(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Keep the benchmark script hash separate from the measured checkout's Git identity."""
+    script = Path(benchmark.__file__).resolve()
+    monkeypatch.setenv("TLA_BENCHMARK_CHECKOUT", str(tmp_path))
+    monkeypatch.setenv("TLA_BENCHMARK_SOURCE_PATH", str(tmp_path / "benchmark.py"))
+
+    def run(command: list[str], *, cwd: Path, **_kwargs: object) -> SimpleNamespace:
+        """Return Git evidence only for the measured checkout."""
+        assert cwd == tmp_path.resolve()
+        return SimpleNamespace(
+            stdout={
+                ("git", "rev-parse", "HEAD"): "measured-revision\n",
+                ("git", "status", "--porcelain"): " M src/torch_linear_assignment/assignment.py\n",
+            }[tuple(command)]
+        )
+
+    monkeypatch.setattr(benchmark.subprocess, "run", run)
+
+    source = benchmark._source_metadata()
+
+    assert source["benchmark_git_revision"] == "measured-revision"
+    assert source["benchmark_git_dirty"] == "dirty"
+    assert source["benchmark_path"] == str(script)
+    assert source["benchmark_sha256"] == hashlib.sha256(script.read_bytes()).hexdigest()
+
+
 @pytest.mark.parametrize("value", ["0", "-1", "nan", "inf"])
 def test_arguments_reject_non_positive_or_non_finite_worker_timeouts(
     monkeypatch: pytest.MonkeyPatch,
@@ -161,6 +229,49 @@ def test_public_cuda_backend_uses_the_installed_public_callable(monkeypatch: pyt
     assert calls == [cost]
 
 
+@pytest.mark.parametrize("validation", ["full", "off"])
+def test_public_indices_callable_passes_validate(monkeypatch: pytest.MonkeyPatch, validation: str) -> None:
+    """Forward the selected mode by the public API's keyword."""
+    cost = torch.tensor([[[4.0, 1.0], [2.0, 3.0]]])
+    expected = (torch.tensor([[0, 1]]), torch.tensor([[1, 0]]))
+
+    def public_solver(input_cost: torch.Tensor, *, validate: str) -> tuple[torch.Tensor, torch.Tensor]:
+        """Require the original input and selected validation mode."""
+        assert input_cost is cost
+        assert validate == validation
+        return expected
+
+    monkeypatch.setattr(assignment_module, "batch_linear_assignment_indices", public_solver)
+
+    operation = benchmark._backend_callable("public_indices", validation)
+
+    assert operation is not None
+    assert operation(cost) is expected
+
+
+@patch.object(assignment_module, "_load_triton_backend", lambda: pytest.fail("private solver must not load"))
+@patch.object(torch.Tensor, "cuda", lambda tensor: tensor)
+def test_public_indices_case_is_unavailable_without_public_pair_api(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Record an unavailable lane on older package releases missing the pair API."""
+    monkeypatch.delattr(assignment_module, "batch_linear_assignment_indices")
+
+    record = benchmark._case_record(
+        run_id="test-run",
+        backend="public_indices",
+        validation="full",
+        batch=1,
+        workers=3,
+        tasks=2,
+        dtype_name="float32",
+        seed=320,
+        warmup=0,
+        repetitions=1,
+    )
+
+    assert record["status"] == "backend_unavailable"
+    assert record["acceptance_eligible"] is False
+
+
 @pytest.mark.parametrize(
     ("loaded_module", "expected"),
     [
@@ -169,10 +280,12 @@ def test_public_cuda_backend_uses_the_installed_public_callable(monkeypatch: pyt
         pytest.param(None, "scipy_fallback", id="no-loaded-gpu-backend"),
     ],
 )
-def test_public_cuda_implementation_identifies_the_executed_backend(
+@pytest.mark.parametrize("backend", ["public_cuda", "public_indices"])
+def test_public_lane_identifies_executed_backend(
     monkeypatch: pytest.MonkeyPatch,
     loaded_module: str | None,
     expected: str,
+    backend: str,
 ) -> None:
     """Classify releases that identify their GPU implementation by loaded module."""
     monkeypatch.delattr(assignment_module, "_uses_triton")
@@ -181,7 +294,7 @@ def test_public_cuda_implementation_identifies_the_executed_backend(
     if loaded_module is not None:
         monkeypatch.setitem(sys.modules, loaded_module, ModuleType(loaded_module))
 
-    assert benchmark._backend_implementation("public_cuda", torch.empty((1, 2, 2))) == expected
+    assert benchmark._backend_implementation(backend, torch.empty((1, 2, 2))) == expected
 
 
 def test_discoverable_triton_module_does_not_mislabel_scipy_fallback(
@@ -203,15 +316,16 @@ def test_discoverable_triton_module_does_not_mislabel_scipy_fallback(
         pytest.param(16, False, "scipy_fallback", id="triton-unusable"),
     ],
 )
-def test_public_cuda_attribution_follows_shape_dispatch(monkeypatch, batch, triton_usable, expected):
+@pytest.mark.parametrize("backend", ["public_cuda", "public_indices"])
+@patch.object(assignment_module, "_warn_cuda_fallback", lambda: None)
+def test_public_attribution_follows_shape_dispatch(monkeypatch, batch, triton_usable, expected, backend):
     """Tell deliberate host routing from kernel execution and from the fallback even when Triton is loaded."""
     monkeypatch.setattr(assignment_module, "_cuda_uses_triton", lambda _cost: triton_usable)
-    monkeypatch.setattr(assignment_module, "_warn_cuda_fallback", lambda: None)
     module = ModuleType("torch_linear_assignment._triton")
     monkeypatch.setitem(sys.modules, module.__name__, module)
     cost = SimpleNamespace(is_cuda=True, shape=(batch, 300, 300), device=torch.device("cuda:0"))
 
-    assert benchmark._backend_implementation("public_cuda", cost) == expected
+    assert benchmark._backend_implementation(backend, cost) == expected
 
 
 def test_public_cuda_attribution_without_a_usability_probe_reports_the_fallback(
@@ -1865,6 +1979,99 @@ def test_case_record_rejects_correct_values_with_wrong_dtype(monkeypatch: pytest
 
     assert record["status"] == "parity_failed"
     assert record["diagnostics"]["contract_violations"] == ["dtype"]
+
+
+@pytest.mark.parametrize(
+    ("workers", "tasks", "validation"),
+    [pytest.param(3, 2, "full", id="tall-full"), pytest.param(2, 3, "off", id="wide-off")],
+)
+@patch.object(torch.Tensor, "cuda", lambda tensor: tensor)
+def test_public_indices_case_matches_scipy(workers: int, tasks: int, validation: str) -> None:
+    """Check cold, warmup, and timed calls against SciPy using the actual public CPU solver."""
+    record = benchmark._case_record(
+        run_id="test-run",
+        backend="public_indices",
+        validation=validation,
+        batch=2,
+        workers=workers,
+        tasks=tasks,
+        dtype_name="float32",
+        seed=320,
+        warmup=1,
+        repetitions=1,
+    )
+
+    assert record["status"] == "measured"
+    assert record["backend"] == "public_indices"
+    assert record["validation_mode"] == validation
+    assert record["parity"] == {"oracle": "scipy_promoted", "exact": True}
+    assert record["timing"]["kernel_ms"]["status"] == "unavailable"
+    assert "pair" in record["timing"]["kernel_ms"]["reason"]
+
+
+@pytest.mark.parametrize(
+    ("rows", "cols", "violation"),
+    [
+        pytest.param(torch.tensor([[2, 0]]), torch.tensor([[1, 0]]), "rows_order", id="unsorted"),
+        pytest.param(torch.tensor([[0, 0]]), torch.tensor([[0, 1]]), "rows_order", id="duplicate-row"),
+        pytest.param(torch.tensor([[0, 3]]), torch.tensor([[0, 1]]), "rows_range", id="out-of-range-row"),
+        pytest.param(torch.tensor([[0, 2]]), torch.tensor([[0, -1]]), "cols_range", id="out-of-range-column"),
+        pytest.param(torch.tensor([[0, 2]], dtype=torch.int32), torch.tensor([[0, 1]]), "rows_dtype", id="dtype"),
+        pytest.param(torch.tensor([[0, 2]]), torch.tensor([0, 1]), "cols_shape", id="shape"),
+        pytest.param(
+            torch.tensor([[0, 2]]), torch.empty((1, 2), dtype=torch.long, device="meta"), "cols_device", id="device"
+        ),
+        pytest.param(torch.tensor([[0, 2]]), torch.tensor([[1, 0]]), None, id="wrong-columns"),
+    ],
+)
+def test_public_indices_parity_rejects_invalid_pairs(
+    rows: torch.Tensor, cols: torch.Tensor, violation: str | None
+) -> None:
+    """Distinguish a broken pair contract from different but structurally valid assignments."""
+    cost = torch.tensor([[[1.0, 9.0], [8.0, 8.0], [9.0, 1.0]]])
+
+    record = benchmark._parity_failure_record(
+        base={"backend": "public_indices"},
+        cost=cost,
+        expected=benchmark._scipy_oracle(cost),
+        actual=(rows, cols),
+        result_call="timed:0",
+        expected_device=cost.device,
+    )
+
+    assert record is not None
+    assert record["status"] == "parity_failed"
+    assert record["acceptance_eligible"] is False
+    diagnostics = record["diagnostics"]
+    assert diagnostics["result_call"] == "timed:0"
+    assert diagnostics["contract_violations"] == ([violation] if violation else [])
+    assert diagnostics.get("first_mismatch") == (
+        {"batch_index": 0, "expected_assignment": [0, -1, 1], "actual_assignment": [1, -1, 0]}
+        if violation is None
+        else None
+    )
+
+
+@patch.dict(
+    sys.modules,
+    {
+        "torch_linear_assignment._triton": SimpleNamespace(
+            _solve=lambda *_args: pytest.fail("map kernel must not launch")
+        )
+    },
+)
+def test_public_indices_kernel_timing_skips_map_only_launches() -> None:
+    """Skip kernel timing even when a loaded Triton map solver can run."""
+    timing = benchmark._kernel_event_timing(
+        SimpleNamespace(is_cuda=True),
+        "triton",
+        1,
+        torch.tensor([[0]]),
+        backend="public_indices",
+    )
+
+    assert timing["status"] == "unavailable"
+    assert "pair" in timing["reason"]
 
 
 def test_emit_saves_jsonl_without_printing_raw_records(

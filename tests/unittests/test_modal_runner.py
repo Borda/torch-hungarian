@@ -7,7 +7,7 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -184,6 +184,24 @@ def test_device_label_counts_repeated_devices(load_runner, monkeypatch: pytest.M
 
 
 # --- an incomplete A/B fails the run --------------------------------------------------------------
+
+
+@patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=""))
+def test_revision_ab_forwards_call_and_validation(
+    comparison, load_runner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The Modal comparison forwards the requested call and validation mode to its driver."""
+    runner = load_runner()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(runner, "REMOTE_PROJECT_DIR", str(tmp_path))
+    monkeypatch.setattr(runner, "_describe_environment", lambda: None)
+    monkeypatch.setattr(runner, "_gpu_gate_failure", lambda min_devices: None)
+    monkeypatch.setattr(runner, "_device_label", lambda: "NVIDIA L4")
+
+    runner.run_revision_ab(COMMIT, "d" * 40, "--call indices --validate=off")
+
+    comparison.assert_called_once()
+    assert comparison.call_args.args[0][-3:] == ["--call", "indices", "--validate=off"]
 
 
 def test_revision_ab_with_a_nonzero_exit_fails_even_with_records(

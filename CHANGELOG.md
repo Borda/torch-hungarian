@@ -14,6 +14,7 @@
 
 ### Added
 
+- Add `--call indices` to the same-session A/B benchmark to compare `batch_linear_assignment_indices` across revisions with full validation or `--validate off`.
 - Add `--gain-presets=none` to the same-session A/B benchmark, so a preset can be run guard-only: no preset must show a gain and each is checked against the median and slowest-shape guards.
 - Add a pre-commit hook that fails when the README Colab cell pinning `--expect-package-version` for the Triton implementation differs from `__version__`.
 
