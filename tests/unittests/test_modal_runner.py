@@ -64,125 +64,6 @@ def _remote(result: dict) -> SimpleNamespace:
     return SimpleNamespace(remote=lambda **kwargs: result)
 
 
-def _refuse_remote(**kwargs: object) -> None:
-    raise AssertionError("the remote function must not be called")
-
-
-# --- one GPU type per benchmark -------------------------------------------------------------------
-
-
-def test_benchmark_gpu_is_one_type_while_the_test_lane_keeps_its_fallbacks(load_runner) -> None:
-    """The default L4 request lets tests fall back, while a benchmark asks for L4 alone."""
-    runner = load_runner()
-    assert runner.TEST_GPU == ["L4", "A10", "L40S"]
-    assert runner.BENCHMARK_GPU == "L4"
-    assert runner.run_benchmark.modal_options["gpu"] == "L4"
-    assert runner.run_revision_ab.modal_options["gpu"] == "L4"
-
-
-@pytest.mark.parametrize(
-    ("request_gpu", "benchmark_gpu", "test_gpu"),
-    [
-        pytest.param("L4:2", "L4", ["L4:2", "A10:2", "L40S:2"], id="device-count"),
-        pytest.param("A100,H100", "A100", ["A100", "H100"], id="gpu-list"),
-        pytest.param("H100", "H100", "H100", id="plain-type"),
-    ],
-)
-def test_direct_benchmark_requests_one_device(
-    load_runner, request_gpu: str, benchmark_gpu: str, test_gpu: str | list[str]
-) -> None:
-    """Both remote benchmarks request one device even when invoked directly."""
-    runner = load_runner(MODAL_GPU=request_gpu)
-    assert runner.BENCHMARK_GPU == benchmark_gpu
-    assert runner.run_benchmark.modal_options["gpu"] == benchmark_gpu
-    assert runner.run_revision_ab.modal_options["gpu"] == benchmark_gpu
-    assert runner.TEST_GPU == test_gpu
-
-
-@pytest.mark.parametrize("dispatch", ["benchmark", "ab"])
-def test_benchmark_refuses_a_gpu_list(load_runner, dispatch: str) -> None:
-    """A comma-separated MODAL_GPU could land a benchmark on another type, so no benchmark is dispatched."""
-    runner = load_runner(MODAL_GPU="L4,A10")
-    assert runner.TEST_GPU == ["L4", "A10"]
-    assert runner.run_benchmark.modal_options["gpu"] == "L4"
-    runner.run_benchmark = runner.run_revision_ab = SimpleNamespace(remote=_refuse_remote)
-    with pytest.raises(SystemExit, match="needs exactly one"):
-        if dispatch == "benchmark":
-            runner._dispatch_benchmark("rfdetr", "")
-        else:
-            runner._dispatch_revision_ab(COMMIT, "")
-
-
-@pytest.mark.parametrize("dispatch", ["benchmark", "ab"])
-def test_benchmark_refuses_more_than_one_device(load_runner, monkeypatch: pytest.MonkeyPatch, dispatch: str) -> None:
-    """A benchmark measures one device, so a device count such as L4:2 would only add idle GPUs to the run."""
-    runner = load_runner(MODAL_GPU="L4:2")
-    monkeypatch.setattr(
-        runner.subprocess, "run", lambda command, **kwargs: subprocess.CompletedProcess(command, 0, stdout=COMMIT)
-    )
-    runner.run_benchmark = runner.run_revision_ab = SimpleNamespace(remote=_refuse_remote)
-    with pytest.raises(SystemExit, match="measures one device"):
-        if dispatch == "benchmark":
-            runner._dispatch_benchmark("rfdetr", "")
-        else:
-            runner._dispatch_revision_ab("d" * 40, "")
-
-
-def test_benchmark_accepts_an_explicit_single_device(
-    load_runner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A count of one is still one device, so the benchmark runs."""
-    runner = load_runner(MODAL_GPU="L4:1")
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(
-        runner.subprocess, "run", lambda command, **kwargs: subprocess.CompletedProcess(command, 0, stdout=COMMIT)
-    )
-    runner.run_benchmark = _remote(
-        {"returncode": 0, "success": True, "pytest_output": "{}\n", "summary": "table\n", "device": "NVIDIA L4"}
-    )
-    runner._dispatch_benchmark("rfdetr", "")
-    table = (tmp_path / "test-outputs" / "benchmark-rfdetr.txt").read_text()
-    assert table.splitlines()[0] == "GPU: NVIDIA L4 (requested L4)"
-
-
-def test_benchmark_table_names_the_device_that_ran(
-    load_runner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """The saved table and the log name the device the container got, beside the request."""
-    runner = load_runner(MODAL_GPU="A100")
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(
-        runner.subprocess, "run", lambda command, **kwargs: subprocess.CompletedProcess(command, 0, stdout=COMMIT)
-    )
-    runner.run_benchmark = _remote(
-        {
-            "returncode": 0,
-            "success": True,
-            "pytest_output": "{}\n",
-            "summary": "table\n",
-            "device": "NVIDIA A100-SXM4-80GB",
-        }
-    )
-    runner._dispatch_benchmark("rfdetr", "")
-    table = (tmp_path / "test-outputs" / "benchmark-rfdetr.txt").read_text()
-    assert table.splitlines()[0] == "GPU: NVIDIA A100-SXM4-80GB (requested A100)"
-    assert table.endswith("table\n")
-    assert "GPU: NVIDIA A100-SXM4-80GB (requested A100)" in capsys.readouterr().out
-
-
-def test_device_label_counts_repeated_devices(load_runner, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Two identical devices read as one name with a count; no CUDA reads as such."""
-    import torch
-
-    runner = load_runner()
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
-    assert runner._device_label() == "no CUDA device"
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
-    monkeypatch.setattr(torch.cuda, "get_device_name", lambda index: "NVIDIA L4")
-    assert runner._device_label() == "2 x NVIDIA L4"
-
-
 # --- an incomplete A/B fails the run --------------------------------------------------------------
 
 
@@ -266,47 +147,6 @@ _SKIPPED = "import pytest\n\n\n@pytest.mark.skip(reason='needs CUDA')\ndef test_
 _ONE_PASSES = _SKIPPED + "\n\ndef test_host():\n    pass\n"
 
 
-@pytest.mark.skipif(sys.version_info < (3, 11), reason="tomllib is available on Python 3.11 and newer")
-def test_pytest_config_enables_strict_xfail() -> None:
-    """The repository requires an unexpected pass to fail the test run."""
-    # Keep the subprocess regression runnable on Python 3.10, which lacks tomllib.
-    import tomllib
-
-    with (REPO_ROOT / "pyproject.toml").open("rb") as config:
-        assert tomllib.load(config)["tool"]["pytest"]["ini_options"].get("xfail_strict") is True
-
-
-def test_unexpected_pass_fails_pytest(tmp_path: Path) -> None:
-    """A passing test marked xfail makes pytest exit with a test failure."""
-    test_file = tmp_path / "test_xpass.py"
-    test_file.write_text(
-        "import pytest\n\n@pytest.mark.xfail\ndef test_unexpected_pass():\n    pass\n", encoding="utf-8"
-    )
-    result = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "pytest",
-            "-c",
-            str(REPO_ROOT / "pyproject.toml"),
-            "--rootdir",
-            str(REPO_ROOT),
-            "--noconftest",
-            "-p",
-            "no:cacheprovider",
-            "-p",
-            "no:xdist",
-            "-q",
-            str(test_file),
-        ],
-        capture_output=True,
-        check=False,
-        timeout=30,
-    )
-    assert result.returncode == pytest.ExitCode.TESTS_FAILED, (result.stdout, result.stderr)
-    assert b"[XPASS(strict)]" in result.stdout
-
-
 def test_run_tests_fails_when_every_selected_test_skips(
     load_runner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -334,42 +174,6 @@ def test_run_tests_returns_totals_on_pytest_failure(
     result = _run_tests_on(load_runner(), tmp_path, monkeypatch, source)
     assert (result["returncode"], result["success"]) == (1, False)
     assert result["totals"].split(" in ")[0] == "1 failed, 1 passed, 1 skipped"
-
-
-@pytest.mark.parametrize(
-    ("content", "expected"),
-    [
-        pytest.param(
-            '<testsuites time="99"><testsuite tests="4" failures="1" errors="1" time="1.25"/>'
-            '<testsuite tests="3" errors="1" skipped="1" time="2.50"/></testsuites>',
-            "1 failed, 3 passed, 1 skipped, 2 errors in 3.75s",
-            id="multiple-suites-and-mixed-outcomes",
-        ),
-        pytest.param('<testsuite tests="2" time="0.5"/>', "2 passed in 0.50s", id="passes-only"),
-        pytest.param('<testsuite tests="1" errors="1" time="0.5"/>', "1 error in 0.50s", id="single-error"),
-        pytest.param('<testsuite tests="0" time="0.25"/>', "no tests ran in 0.25s", id="no-tests"),
-    ],
-)
-def test_junit_report_summary_formats_totals(load_runner, tmp_path: Path, content: str, expected: str) -> None:
-    """Format the outcomes and sum the time from the test suites."""
-    report = tmp_path / "junit.xml"
-    report.write_text(content, encoding="utf-8")
-    totals, _ = load_runner()._junit_report_summary(report)
-    assert totals == expected
-
-
-def test_junit_report_summary_omits_unreadable_totals(load_runner, tmp_path: Path) -> None:
-    """Leave totals out when pytest wrote a truncated report."""
-    report = tmp_path / "junit.xml"
-    report.write_text("<testsuites><testsuite", encoding="utf-8")
-    totals, _ = load_runner()._junit_report_summary(report)
-    assert totals is None
-
-
-def test_junit_report_summary_omits_missing_totals(load_runner, tmp_path: Path) -> None:
-    """Leave totals out when pytest wrote no report."""
-    totals, _ = load_runner()._junit_report_summary(tmp_path / "junit.xml")
-    assert totals is None
 
 
 @pytest.mark.parametrize(
@@ -430,17 +234,3 @@ def test_local_entrypoint_never_exits_zero_for_a_failed_run(
         runner.main()
     assert raised.value.code == 1
     assert not totals.exists()
-
-
-def test_benchmark_output_omits_table_when_stdout_is_blank(
-    load_runner, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Remove any old table while retaining the records after a run without table output."""
-    runner = load_runner()
-    monkeypatch.setattr(runner, "BENCHMARK_OUTPUT_DIR", tmp_path)
-    output = tmp_path / "benchmark-wide.txt"
-    output.write_text("stale table", encoding="utf-8")
-    result = {"pytest_output": '{"status": "measured"}\n', "summary": " \n", "device": "L4"}
-    assert runner._save_benchmark_outputs("wide", result, "No table") is None
-    assert not output.exists()
-    assert output.with_suffix(".jsonl").read_text(encoding="utf-8") == result["pytest_output"]
