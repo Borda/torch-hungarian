@@ -40,22 +40,7 @@ jobs:
       run: |
         for distribution in "$GITHUB_WORKSPACE"/dist/*.whl "$GITHUB_WORKSPACE"/dist/*.tar.gz; do
           python -m pip install --no-deps --force-reinstall "$distribution"
-          python - "$distribution" <<'PY'
-        import importlib.metadata as metadata
-        import importlib.util
-        import os
-        import sys
-        from pathlib import Path
-
-        distribution = Path(sys.argv[1]).name
-        expected = os.environ["GITHUB_REF_NAME"].removeprefix("v")
-        actual = metadata.version("torch-hungarian")
-        assert actual == expected, f"release tag {expected!r} != {distribution} version {actual!r}"
-        origin = Path(importlib.util.find_spec("torch_linear_assignment").origin).resolve()
-        workspace = Path(os.environ["GITHUB_WORKSPACE"]).resolve()
-        assert workspace not in origin.parents, f"{distribution} import shadowed by the checkout: {origin}"
-        print(f"{distribution}: version {actual} | module {origin}")
-        PY
+          python "$GITHUB_WORKSPACE/.github/scripts/verify_distributions.py" "$distribution"
         done
 
     - name: Upload verified distributions
