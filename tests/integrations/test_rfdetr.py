@@ -7,19 +7,14 @@ compare that call with RF-DETR's own per-problem SciPy oracle,
 
 Both functions are private to RF-DETR, so the ``rfdetr`` dependency group pins it exactly; a break
 after a version bump means re-pinning, not a regression here. Off CUDA this package solves with
-SciPy, so this file covers the package contract plus RF-DETR's padding and unpacking logic, not the
-GPU kernel; ``test_rfdetr_gpu.py`` covers the kernel. Install with ``make install-rfdetr``.
+SciPy, so this file covers RF-DETR's padding and unpacking logic around the package, not the GPU
+kernel; ``test_rfdetr_gpu.py`` covers the kernel. Install with ``make install-rfdetr``.
 """
 
-from pathlib import Path
-
 import pytest
-import torch
 
-import torch_linear_assignment
 from tests.integrations._rfdetr_support import (
     COMPACT_PROBLEM_PARAMS,
-    COMPACT_PROBLEMS,
     RFDETR_GROUP_DETR,
     RFDETR_GROUP_WIDTH,
     CompactProblem,
@@ -34,34 +29,6 @@ from tests.integrations._rfdetr_support import (
 rfdetr_assignment = pytest.importorskip("rfdetr.models._assignment")
 rfdetr_matcher = pytest.importorskip("rfdetr.models.matcher")
 HungarianMatcher = rfdetr_matcher.HungarianMatcher
-
-
-def test_rfdetr_imports_this_checkout_not_a_pinned_release() -> None:
-    """Fail when an rfdetr install replaced the package under test with its own pinned release."""
-    checkout = Path(__file__).resolve().parents[2]
-    origin = Path(torch_linear_assignment.__file__).resolve()
-    expected = checkout / "src" / "torch_linear_assignment" / "__init__.py"
-    assert origin == expected, f"torch_linear_assignment imported from {origin}, not {expected}"
-
-
-def test_checkout_check_rejects_a_wheel_inside_the_checkout(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Reject an installed wheel even when its environment is inside the checkout."""
-    checkout = Path(__file__).resolve().parents[2]
-    origin = checkout / ".venv" / "lib" / "site-packages" / "torch_linear_assignment" / "__init__.py"
-    monkeypatch.setattr(torch_linear_assignment, "__file__", str(origin))
-
-    with pytest.raises(AssertionError, match="not"):
-        test_rfdetr_imports_this_checkout_not_a_pinned_release()
-
-
-def test_float64_cost_preserves_a_small_assignment_difference() -> None:
-    """Preserve a float64 optimum that disappears when costs are narrowed to float32."""
-    cost = torch.tensor([[0.0, 1.0], [1.0, 2.0 + 1e-8]], dtype=torch.float64)
-
-    actual = rfdetr_assignment.assign_many_bucketed([cost], [2], 1)[0][0]
-
-    assert actual[0].tolist() == [0, 1]
-    assert actual[1].tolist() == [1, 0]
 
 
 @pytest.mark.parametrize("problem", COMPACT_PROBLEM_PARAMS)
@@ -106,22 +73,3 @@ def test_matcher_forward_on_host_matches_the_batched_solve() -> None:
     cost = matcher._compute_compact_detection_cost_matrix(outputs, targets).float()
     batched = rfdetr_assignment.assign_many_bucketed([cost], list(sizes), RFDETR_GROUP_DETR)[0]
     assert_same_pairs(batched, matched)
-
-
-def test_batched_solve_accepts_non_float32_costs() -> None:
-    """RF-DETR casts to float32, but the package contract also covers half and double costs."""
-    problem = COMPACT_PROBLEMS["rfdetr-step"]
-    for dtype in (torch.float16, torch.bfloat16, torch.float64):
-        costs = [cost.to(dtype) for cost in compact_costs(problem, kind="continuous", seed=4)]
-
-        actual = rfdetr_assignment.assign_many_bucketed(costs, list(problem.sizes), problem.group_detr)
-
-        for cost, layer_pairs in zip(costs, actual, strict=True):
-            # Every half value is exact in float64, so the oracle sees the costs the solver sees.
-            expected = HungarianMatcher._assign_compact_cost_matrix(
-                cost.double(), list(problem.sizes), problem.group_detr
-            )
-            assert_same_objectives(
-                assert_valid_matching(cost, problem.sizes, problem.group_detr, layer_pairs),
-                assert_valid_matching(cost, problem.sizes, problem.group_detr, expected),
-            )

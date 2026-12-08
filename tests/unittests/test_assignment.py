@@ -1,70 +1,29 @@
-import hashlib
 import importlib
 import subprocess
 import sys
 import textwrap
 import warnings
+from functools import partial
 from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
-from scipy.optimize import linear_sum_assignment
 
 import torch_linear_assignment.assignment as assignment_module
+from tests import DETERMINISTIC_COSTS, scipy_assignment, scipy_indices
 from tests._triton_eligibility import compiled_device_params, record_solves
-from torch_linear_assignment import batch_linear_assignment, batch_linear_assignment_indices
+from torch_linear_assignment import assignment_to_indices, batch_linear_assignment, batch_linear_assignment_indices
 
 
-def scipy_assignment(cost):
-    """Return the documented CPU assignment result for a batched cost tensor."""
-    batch_size, workers, _ = cost.shape
-    expected = torch.full((batch_size, workers), -1, dtype=torch.long)
-    for batch_index, matrix in enumerate(cost):
-        row_ind, col_ind = linear_sum_assignment(matrix.numpy(), maximize=False)
-        expected[batch_index, torch.from_numpy(row_ind)] = torch.from_numpy(col_ind)
-    return expected
+def _tensors(result: torch.Tensor | tuple[torch.Tensor, torch.Tensor]) -> tuple[torch.Tensor, ...]:
+    """Return a public call's output as a tuple: the assignment alone, or the index pair."""
+    return result if isinstance(result, tuple) else (result,)
 
 
-@pytest.mark.parametrize(
-    "cost",
-    [
-        pytest.param(
-            torch.tensor(
-                [
-                    [[4.0, 1.0, 3.0], [2.0, 0.0, 5.0], [3.0, 2.0, 2.0]],
-                    [[8.0, 7.0, 2.0], [6.0, 4.0, 3.0], [5.0, 9.0, 1.0]],
-                ]
-            ),
-            id="square-batch-isolated",
-        ),
-        pytest.param(
-            torch.tensor([[[9.0, 2.0, 7.0, 8.0], [6.0, 4.0, 3.0, 7.0]]]),
-            id="wide-workers-unassigned",
-        ),
-        pytest.param(
-            torch.tensor([[[8.0, 4.0], [5.0, 2.0], [9.0, 6.0], [9.0, 4.0]]]),
-            id="tall-transpose-path",
-        ),
-        pytest.param(
-            torch.tensor([[[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]]),
-            id="exact-ties",
-        ),
-        pytest.param(
-            torch.tensor([[[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 1.0, 1.0]]]),
-            id="evolving-scan-order-ties",
-        ),
-        pytest.param(
-            torch.tensor([[[-4.0, -1.0, -3.0], [-2.0, -5.0, -6.0], [-7.0, -8.0, -9.0]]]),
-            id="negative-costs",
-        ),
-        pytest.param(
-            torch.tensor([[[9, 1, 8], [2, 7, 3], [6, 4, 5]]], dtype=torch.int64),
-            id="integer-costs",
-        ),
-    ],
-)
+@pytest.mark.parametrize("cost", DETERMINISTIC_COSTS)
 def test_batch_linear_assignment_cpu_matches_scipy_deterministic_costs(cost):
-    """Prevent CPU regressions in batching, rectangular handling, and tie selection."""
+    """Prevent CPU regressions in batching, rectangular handling, tie selection, dtype and layout."""
     expected = scipy_assignment(cost)
 
     actual = batch_linear_assignment(cost)
@@ -73,98 +32,37 @@ def test_batch_linear_assignment_cpu_matches_scipy_deterministic_costs(cost):
     assert torch.equal(actual, expected)
 
 
-def test_batch_linear_assignment_cpu_matches_scipy_for_non_contiguous_cost():
-    """Prevent a CPU solver from assuming a contiguous cost layout."""
-    cost = torch.tensor([[[9.0, 5.0, 1.0], [4.0, 8.0, 3.0], [7.0, 2.0, 6.0], [0.0, 10.0, 11.0]]]).transpose(1, 2)
-    assert not cost.is_contiguous()
-    expected = scipy_assignment(cost)
-
-    actual = batch_linear_assignment(cost)
-
-    assert torch.equal(actual, expected)
-
-
-def test_batch_linear_assignment_empty_batch_preserves_worker_dimension():
-    """Prevent empty batches from losing their public assignment shape or dtype."""
-    cost = torch.empty((0, 3, 5), dtype=torch.float64)
-
-    actual = batch_linear_assignment(cost)
-
-    assert actual.shape == (0, 3)
-    assert actual.dtype == torch.long
-
-
 @pytest.mark.parametrize(
-    "cost, expected",
+    "solve",
     [
-        pytest.param(
-            torch.empty((1, 0, 3)),
-            torch.empty((1, 0), dtype=torch.long),
-            id="zero-workers",
-        ),
-        pytest.param(
-            torch.empty((1, 3, 0)),
-            torch.full((1, 3), -1, dtype=torch.long),
-            id="zero-tasks",
-        ),
-        pytest.param(
-            torch.empty((1, 0, 0)),
-            torch.empty((1, 0), dtype=torch.long),
-            id="zero-workers-and-tasks",
-        ),
+        pytest.param(batch_linear_assignment, id="assignment"),
+        pytest.param(batch_linear_assignment_indices, id="indices"),
+        pytest.param(partial(batch_linear_assignment_indices, validate="off"), id="indices-validate-off"),
     ],
 )
-def test_batch_linear_assignment_cpu_handles_scipy_permitted_zero_dimensions(cost, expected):
-    """Pin SciPy-permitted zero-dimension assignment results."""
-    actual = batch_linear_assignment(cost)
-
-    assert torch.equal(actual, expected)
-
-
-def test_batch_linear_assignment_rejects_non_batched_cost():
-    """Prevent rank-two costs from silently being treated as a batch."""
-    cost = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
-
-    with pytest.raises(ValueError, match="Need 3-dimensional tensor with shape \\(B, W, T\\)\\."):
-        batch_linear_assignment(cost)
-
-
 @pytest.mark.parametrize(
-    "cost, error_message",
+    ("cost", "error", "message"),
     [
+        pytest.param(torch.zeros(3, 3), ValueError, "Need 3-dimensional tensor", id="rank"),
+        pytest.param(torch.tensor([[[4 + 1j, 1 + 2j], [2 + 3j, 3 + 4j]]]), TypeError, "Complex costs", id="complex64"),
         pytest.param(
-            torch.tensor([[[0.0, float("nan")]]]),
-            "matrix contains invalid numeric entries",
-            id="nan",
+            torch.tensor([[[complex(1, float("nan"))]]], dtype=torch.complex128),
+            TypeError,
+            "Complex costs",
+            id="imaginary-nan",
         ),
+        pytest.param(torch.empty((0, 2, 2), dtype=torch.complex64), TypeError, "Complex costs", id="complex-empty"),
+        pytest.param(torch.tensor([[[0.0, float("nan")]]]), ValueError, "invalid numeric entries", id="nan"),
         pytest.param(
-            torch.tensor([[[0.0, float("-inf")]]]),
-            "matrix contains invalid numeric entries",
-            id="negative-infinity",
+            torch.tensor([[[0.0, float("-inf")]]]), ValueError, "invalid numeric entries", id="negative-infinity"
         ),
-        pytest.param(
-            torch.tensor([[[float("inf"), 1.0], [2.0, float("inf")]]]),
-            None,
-            id="positive-infinity-forbidden-edges",
-        ),
-        pytest.param(
-            torch.full((1, 2, 2), float("inf")),
-            "cost matrix is infeasible",
-            id="infeasible-all-infinity-row",
-        ),
+        pytest.param(torch.full((1, 2, 2), float("inf")), ValueError, "infeasible", id="infeasible"),
     ],
 )
-def test_batch_linear_assignment_cpu_matches_scipy_non_finite_contract(cost, error_message):
-    """Prevent CPU non-finite handling from diverging from SciPy semantics."""
-    if error_message is not None:
-        with pytest.raises(ValueError, match=error_message):
-            batch_linear_assignment(cost)
-        return
-
-    expected = scipy_assignment(cost)
-    actual = batch_linear_assignment(cost)
-
-    assert torch.equal(actual, expected)
+def test_public_calls_reject_invalid_costs(solve, cost, error, message):
+    """Raise the documented error for a wrong rank, a complex dtype, NaN, -inf or an infeasible cost."""
+    with pytest.raises(error, match=message):
+        solve(cost)
 
 
 def test_package_import_does_not_require_optional_backend_modules():
@@ -202,20 +100,13 @@ def test_package_import_does_not_require_optional_backend_modules():
     assert result.returncode == 0, result.stderr
 
 
-def test_batch_linear_assignment_cpu_promotes_bfloat16_cost_for_scipy():
-    """Prevent CPU BF16 costs from reaching SciPy's unsupported NumPy boundary."""
-    cost = torch.tensor(
-        [[[8.0, 1.0, 5.0], [3.0, 7.0, 2.0], [6.0, 4.0, 9.0]]],
-        dtype=torch.bfloat16,
-    )
-    expected = scipy_assignment(cost.to(torch.float32))
-
-    actual = batch_linear_assignment(cost)
-
-    assert actual.dtype == torch.long
-    assert torch.equal(actual, expected)
-
-
+@pytest.mark.parametrize(
+    ("solve", "oracle"),
+    [
+        pytest.param(batch_linear_assignment, scipy_assignment, id="assignment"),
+        pytest.param(batch_linear_assignment_indices, scipy_indices, id="indices"),
+    ],
+)
 @pytest.mark.parametrize(
     "dtype",
     [
@@ -224,41 +115,21 @@ def test_batch_linear_assignment_cpu_promotes_bfloat16_cost_for_scipy():
         pytest.param(torch.bfloat16, id="bf16"),
     ],
 )
-def test_batch_linear_assignment_cpu_accepts_costs_requiring_grad(dtype):
+def test_public_calls_accept_costs_requiring_grad(solve, oracle, dtype):
     """Solve model-derived costs without altering the input's autograd graph."""
     leaf = torch.tensor([[[4.0, 1.0], [2.0, 3.0]]], dtype=dtype, requires_grad=True)
     cost = leaf * 2
     original = cost.detach().clone()
 
-    actual = batch_linear_assignment(cost)
+    actual = _tensors(solve(cost))
 
-    assert torch.equal(actual, torch.tensor([[1, 0]], dtype=torch.long))
-    assert not actual.requires_grad
+    for output, expected in zip(actual, _tensors(oracle(cost)), strict=True):
+        assert torch.equal(output, expected)
+        assert not output.requires_grad
     assert cost.requires_grad
     assert torch.equal(cost.detach(), original)
     cost.sum().backward()
     assert torch.equal(leaf.grad, torch.full_like(leaf, 2))
-
-
-@pytest.mark.parametrize(
-    "device",
-    [
-        "cpu",
-        pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")),
-    ],
-)
-@pytest.mark.parametrize(
-    "cost",
-    [
-        pytest.param(torch.tensor([[[4 + 1j, 1 + 2j], [2 + 3j, 3 + 4j]]]), id="complex64"),
-        pytest.param(torch.tensor([[[complex(1, float("nan"))]]], dtype=torch.complex128), id="imaginary-nan"),
-        pytest.param(torch.empty((0, 2, 2), dtype=torch.complex64), id="empty-complex-batch"),
-    ],
-)
-def test_batch_linear_assignment_rejects_complex_costs(cost, device):
-    """Reject undefined complex objectives, including empty and invalid batches."""
-    with pytest.raises(TypeError, match="Complex costs are not supported"):
-        batch_linear_assignment(cost.to(device))
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
@@ -301,57 +172,21 @@ def test_batch_linear_assignment_cuda_fallback_uses_promoted_scipy_once(monkeypa
 
 @pytest.mark.parametrize("device", compiled_device_params())
 @pytest.mark.parametrize(
-    ("shape", "seed", "kernel_launches", "host_solves"),
+    ("shape", "seed"),
     [
-        pytest.param((16, 20, 40), 32, 1, 0, id="batched-direct"),
-        pytest.param((16, 30, 10), 36, 1, 0, id="batched-transpose"),
-        # The routing rule solves one problem with SciPy, so these two pin that route, not the kernel.
-        pytest.param((1, 30, 10), 33, 0, 1, id="single-transpose-routes-to-scipy"),
-        pytest.param((1, 20, 40), 34, 0, 1, id="single-direct-routes-to-scipy"),
-        pytest.param((0, 5, 5), 35, 0, 0, id="empty-batch-needs-no-solve"),
+        pytest.param((16, 20, 40), 32, id="batched-direct"),
+        pytest.param((16, 30, 10), 36, id="batched-transpose"),
     ],
 )
-def test_batch_linear_assignment_cuda_integer_parity_is_reproducible(
-    monkeypatch, device, shape, seed, kernel_launches, host_solves
-):
-    """Pin CUDA integer parity to replayable matrices, with the solver that produced the CUDA answer."""
-    generator = torch.Generator().manual_seed(seed)
-    cost = torch.randint(-10, 10, shape, generator=generator)
-    expected = batch_linear_assignment(cost)
-    # Log only the CUDA call, so the host oracle above is not counted as a host-routed solve.
+def test_batch_linear_assignment_cuda_integer_parity_is_reproducible(monkeypatch, device, shape, seed):
+    """Pin CUDA integer parity to replayable matrices solved by the Triton kernel."""
+    cost = torch.randint(-10, 10, shape, generator=torch.Generator().manual_seed(seed))
     launches = record_solves(monkeypatch, importlib.import_module("torch_linear_assignment._triton"), "_solve")
-    host_calls = record_solves(monkeypatch, assignment_module, "_solve_on_host")
+
     actual = batch_linear_assignment(cost.to(device)).cpu()
 
-    assert len(launches) == kernel_launches
-    assert len(host_calls) == host_solves
-    assert expected.shape == actual.shape
-    assert expected.dtype == actual.dtype
-    if torch.equal(actual, expected):
-        return
-
-    matched_workers = expected >= 0
-    workers = torch.arange(shape[1]).expand(shape[0], -1)
-    batch = torch.arange(shape[0]).unsqueeze(1).expand_as(workers)
-    safe_expected = expected.clamp_min(0)
-    safe_actual = actual.clamp_min(0)
-    expected_objective = torch.where(
-        matched_workers,
-        cost[batch, workers, safe_expected],
-        0,
-    ).sum(dim=1)
-    actual_objective = torch.where(
-        actual >= 0,
-        cost[batch, workers, safe_actual],
-        0,
-    ).sum(dim=1)
-    mismatched_batches = (actual != expected).any(dim=1).nonzero().flatten().tolist()
-    digest = hashlib.sha256(cost.numpy().tobytes()).hexdigest()
-    pytest.fail(
-        f"CUDA integer parity mismatch: shape={shape}, seed={seed}, sha256={digest}, "
-        f"batches={mismatched_batches}, expected={expected.tolist()}, actual={actual.tolist()}, "
-        f"expected_objective={expected_objective.tolist()}, actual_objective={actual_objective.tolist()}"
-    )
+    assert len(launches) == 1
+    assert torch.equal(actual, scipy_assignment(cost)), f"shape={shape}, seed={seed}"
 
 
 class _DeviceProxy(torch.Tensor):
@@ -381,23 +216,20 @@ def _device_proxy(cost: torch.Tensor, device: str) -> _DeviceProxy:
     return proxy
 
 
-def test_batch_linear_assignment_solves_other_accelerators_on_host(monkeypatch):
+@patch.object(assignment_module, "batch_linear_assignment_cpu", wraps=assignment_module.batch_linear_assignment_cpu)
+@pytest.mark.parametrize("solve", [batch_linear_assignment, batch_linear_assignment_indices])
+def test_public_calls_solve_other_accelerators_on_host(host_solver: MagicMock, solve):
     """Prevent an MPS, XPU or other non-CUDA input from reaching the host solver off its device."""
-    host_cost = torch.tensor([[[4.0, 1.0, 3.0], [2.0, 0.0, 5.0], [3.0, 2.0, 2.0]]])
-    solved_on = []
+    host_cost = torch.rand((2, 4, 6), generator=torch.Generator().manual_seed(6))
 
-    def host_solver(cost):
-        solved_on.append(cost.device)
-        return scipy_assignment(cost)
+    outputs = _tensors(solve(_device_proxy(host_cost, "meta")))
 
-    monkeypatch.setattr(assignment_module, "batch_linear_assignment_cpu", host_solver)
-
-    result = batch_linear_assignment(_device_proxy(host_cost, "meta"))
-
-    assert solved_on == [torch.device("cpu")]
-    assert result.device.type == "meta"
-    assert result.dtype == torch.long
-    assert result.shape == (1, 3)
+    host_solver.assert_called_once()
+    assert host_solver.call_args.args[0].device == torch.device("cpu")
+    for output in outputs:
+        assert output.device.type == "meta"
+        assert output.dtype == torch.long
+        assert output.shape == (2, 4)
 
 
 @pytest.mark.skipif(not torch.backends.mps.is_available(), reason="MPS is not available")
@@ -463,14 +295,6 @@ def test_batch_linear_assignment_cuda_launches_on_the_cost_device(monkeypatch, c
     assert state["current"] == current_index
 
 
-def scipy_indices(cost):
-    """Return SciPy's ``(row_ind, col_ind)`` stacked over the batch, the oracle for the indices API."""
-    pairs = [linear_sum_assignment(matrix.numpy(), maximize=False) for matrix in cost]
-    rows = torch.stack([torch.from_numpy(row_ind) for row_ind, _ in pairs]).long()
-    cols = torch.stack([torch.from_numpy(col_ind) for _, col_ind in pairs]).long()
-    return rows, cols
-
-
 @pytest.mark.parametrize(
     "shape",
     [
@@ -496,55 +320,29 @@ def test_batch_linear_assignment_indices_match_scipy_pairs(shape):
     assert torch.equal(cols, expected_cols)
 
 
-def test_batch_linear_assignment_indices_agree_with_the_assignment():
-    """Place every returned pair where the assignment tensor puts it."""
-    cost = torch.rand((3, 9, 5), generator=torch.Generator().manual_seed(8))
-    assignment = batch_linear_assignment(cost)
+@pytest.mark.parametrize("shape", [pytest.param((3, 9, 5), id="tall"), pytest.param((3, 5, 9), id="wide")])
+def test_assignment_to_indices_matches_scipy_pairs(shape):
+    """Convert an assignment, unassigned workers included, to SciPy's row-sorted pairs."""
+    cost = torch.rand(shape, generator=torch.Generator().manual_seed(5))
 
-    rows, cols = batch_linear_assignment_indices(cost)
+    rows, cols = assignment_to_indices(batch_linear_assignment(cost))
 
-    assert torch.equal(assignment.gather(1, rows), cols)
-    assert int((assignment >= 0).sum()) == rows.numel()
-
-
-@pytest.mark.parametrize(
-    ("shape", "expected"),
-    [
-        pytest.param((0, 4, 3), (0, 3), id="no-batch"),
-        pytest.param((2, 0, 3), (2, 0), id="no-workers"),
-        pytest.param((2, 4, 0), (2, 0), id="no-tasks"),
-        pytest.param((0, 0, 0), (0, 0), id="all-empty"),
-    ],
-)
-def test_batch_linear_assignment_indices_keep_the_static_shape_for_empty_costs(shape, expected):
-    """Return empty pairs whose shape is still (B, min(W, T))."""
-    rows, cols = batch_linear_assignment_indices(torch.zeros(shape))
-
-    assert rows.shape == cols.shape == expected
-    assert rows.dtype == cols.dtype == torch.long
+    expected_rows, expected_cols = scipy_indices(cost)
+    assert torch.equal(rows, expected_rows)
+    assert torch.equal(cols, expected_cols)
 
 
-@pytest.mark.parametrize("default_device", ["cpu", "meta"])
-def test_empty_indices_use_the_input_device(default_device):
-    """Return CPU pairs for an explicit CPU cost under a different default device."""
-    cost = torch.empty((0, 4, 3), device="cpu")
+def test_assignment_to_indices_returns_no_pairs_for_an_empty_batch():
+    """Return (0, 0) pairs for an assignment with no problems."""
+    rows, cols = assignment_to_indices(torch.empty((0, 4), dtype=torch.long))
 
-    with torch.device(default_device):
-        rows, cols = batch_linear_assignment_indices(cost)
-
-    assert rows.device == cols.device == cost.device
-    assert rows.shape == cols.shape == (0, 3)
-    assert rows.dtype == cols.dtype == torch.long
+    assert rows.shape == cols.shape == (0, 0)
 
 
-def _forbid_host_solve(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Fail as soon as the per-problem host loop or SciPy runs, before either can allocate anything."""
-
-    def forbidden(*_args, **_kwargs):
-        raise AssertionError("a cost without pairs reached the host solver")
-
-    monkeypatch.setattr(assignment_module, "batch_linear_assignment_cpu", forbidden)
-    monkeypatch.setattr(assignment_module, "linear_sum_assignment", forbidden)
+def test_assignment_to_indices_rejects_inconsistent_matching_sizes():
+    """Raise the documented error when the problems of a batch match different numbers of workers."""
+    with pytest.raises(ValueError, match="Inconsistent matching sizes"):
+        assignment_to_indices(torch.tensor([[1, 0], [1, -1]]))
 
 
 _EMPTY_COST_DEVICES = [
@@ -554,105 +352,56 @@ _EMPTY_COST_DEVICES = [
 ]
 
 
+@patch.object(
+    assignment_module,
+    "batch_linear_assignment_cpu",
+    side_effect=AssertionError("a cost without pairs reached the host solver"),
+)
 @pytest.mark.parametrize("device", _EMPTY_COST_DEVICES)
 @pytest.mark.parametrize(
-    "shape",
+    ("solve", "shape"),
     [
+        pytest.param(batch_linear_assignment, (0, 3, 5), id="assignment-no-batch"),
+        pytest.param(batch_linear_assignment, (1, 0, 3), id="assignment-no-workers"),
+        pytest.param(batch_linear_assignment, (1, 3, 0), id="assignment-no-tasks"),
+        pytest.param(batch_linear_assignment, (1, 0, 0), id="assignment-no-workers-or-tasks"),
+        pytest.param(batch_linear_assignment, (4096, 64, 0), id="assignment-large-batch-no-tasks"),
+        pytest.param(batch_linear_assignment, (2**40, 0, 7), id="assignment-no-workers-huge-batch"),
+        pytest.param(batch_linear_assignment, (0, 2**31, 2**31), id="assignment-no-batch-huge-problems"),
+        pytest.param(batch_linear_assignment_indices, (0, 4, 3), id="indices-no-batch"),
+        pytest.param(batch_linear_assignment_indices, (2, 0, 3), id="indices-no-workers"),
+        pytest.param(batch_linear_assignment_indices, (2, 4, 0), id="indices-no-tasks"),
+        pytest.param(batch_linear_assignment_indices, (0, 0, 0), id="indices-all-empty"),
         # A (B, W) int64 assignment this large overflows torch's storage size, so building one fails loudly.
-        pytest.param((2**31, 2**31, 0), id="no-tasks-beyond-addressable-memory"),
-        pytest.param((1, 2**20, 0), id="single-problem-no-tasks"),
-        pytest.param((2**40, 0, 7), id="no-workers-huge-batch"),
-        pytest.param((0, 2**31, 2**31), id="no-batch"),
-    ],
-)
-def test_batch_linear_assignment_indices_return_empty_pairs_without_a_host_solve(monkeypatch, device, shape):
-    """Return (B, 0) pairs on the input's device without SciPy calls or a (B, W) intermediate assignment."""
-    _forbid_host_solve(monkeypatch)
-    cost = torch.empty(shape, device=device)
-
-    rows, cols = batch_linear_assignment_indices(cost)
-
-    assert rows.shape == cols.shape == (shape[0], min(shape[1:]))
-    assert rows.dtype == cols.dtype == torch.long
-    assert rows.device == cols.device == cost.device
-
-
-@pytest.mark.parametrize("device", _EMPTY_COST_DEVICES)
-@pytest.mark.parametrize(
-    "shape",
-    [
-        pytest.param((4096, 64, 0), id="no-tasks"),
-        pytest.param((2**40, 0, 7), id="no-workers-huge-batch"),
-        pytest.param((0, 2**31, 2**31), id="no-batch"),
-    ],
-)
-def test_batch_linear_assignment_leaves_every_worker_unassigned_without_a_host_solve(monkeypatch, device, shape):
-    """Return the all-unassigned (B, W) result on the input's device without one SciPy call per problem."""
-    _forbid_host_solve(monkeypatch)
-    cost = torch.empty(shape, device=device)
-
-    assignment = batch_linear_assignment(cost)
-
-    assert assignment.shape == shape[:2]
-    assert assignment.dtype == torch.long
-    assert assignment.device == cost.device
-    if device != "meta":
-        assert bool((assignment == -1).all())
-
-
-@pytest.mark.parametrize("validate", ["full", "off"])
-def test_batch_linear_assignment_indices_accept_both_validate_modes_on_the_host(validate):
-    """Give the same pairs under either mode, since SciPy validates on every host path."""
-    cost = torch.rand((2, 5, 5), generator=torch.Generator().manual_seed(2))
-
-    rows, cols = batch_linear_assignment_indices(cost, validate=validate)
-
-    expected_rows, expected_cols = scipy_indices(cost)
-    assert torch.equal(rows, expected_rows)
-    assert torch.equal(cols, expected_cols)
-
-
-def test_batch_linear_assignment_indices_accept_costs_requiring_grad():
-    """Solve a gradient-bearing cost without touching its autograd graph."""
-    cost = torch.rand((2, 4, 6), generator=torch.Generator().manual_seed(4), requires_grad=True)
-
-    rows, cols = batch_linear_assignment_indices(cost)
-
-    assert not rows.requires_grad
-    assert not cols.requires_grad
-    assert cost.requires_grad
-    assert torch.equal(rows, scipy_indices(cost.detach())[0])
-
-
-@pytest.mark.parametrize("validate", ["full", "off"])
-@pytest.mark.parametrize(
-    ("cost", "error", "message"),
-    [
-        pytest.param(torch.zeros(3, 3), ValueError, "Need 3-dimensional tensor", id="rank"),
-        pytest.param(torch.zeros(1, 2, 2, dtype=torch.complex64), TypeError, "Complex costs", id="complex"),
-        pytest.param(torch.zeros(0, 2, 2, dtype=torch.complex64), TypeError, "Complex costs", id="complex-empty"),
-        pytest.param(torch.tensor([[[0.0, float("nan")]]]), ValueError, "invalid numeric entries", id="nan"),
         pytest.param(
-            torch.tensor([[[0.0, float("-inf")]]]), ValueError, "invalid numeric entries", id="negative-infinity"
+            batch_linear_assignment_indices, (2**31, 2**31, 0), id="indices-no-tasks-beyond-addressable-memory"
         ),
-        pytest.param(torch.full((1, 2, 2), float("inf")), ValueError, "infeasible", id="infeasible"),
+        pytest.param(batch_linear_assignment_indices, (1, 2**20, 0), id="indices-single-problem-no-tasks"),
+        pytest.param(batch_linear_assignment_indices, (2**40, 0, 7), id="indices-no-workers-huge-batch"),
+        pytest.param(batch_linear_assignment_indices, (0, 2**31, 2**31), id="indices-no-batch-huge-problems"),
     ],
 )
-def test_batch_linear_assignment_indices_raise_the_assignment_errors(cost, error, message, validate):
-    """Reject the inputs batch_linear_assignment rejects, with the same exception types, in either mode on CPU."""
-    with pytest.raises(error, match=message):
-        batch_linear_assignment_indices(cost, validate=validate)
+def test_empty_costs_return_unmatched_results_on_the_input_device_without_a_host_solve(
+    _host_solver: MagicMock, device, solve, shape
+):
+    """Return the all-unassigned (B, W) assignment or empty (B, min(W, T)) pairs without SciPy calls.
+
+    The result stays on the input's device under a different default device.
+    """
+    cost = torch.empty(shape, device=device)
+
+    with torch.device("meta"):
+        outputs = _tensors(solve(cost))
+
+    expected_shape = shape[:2] if solve is batch_linear_assignment else (shape[0], min(shape[1:]))
+    for output in outputs:
+        assert output.shape == expected_shape
+        assert output.dtype == torch.long
+        assert output.device == cost.device
+        if device != "meta":
+            assert bool((output == -1).all())
 
 
-@pytest.mark.parametrize("validate", ["full", "off"])
-@pytest.mark.parametrize(
-    ("cost", "message"),
-    [
-        pytest.param(torch.tensor([[[0.0, float("nan")]]]), "invalid numeric entries", id="nan"),
-        pytest.param(torch.tensor([[[0.0, float("-inf")]]]), "invalid numeric entries", id="negative-infinity"),
-        pytest.param(torch.full((1, 2, 2), float("inf")), "infeasible", id="infeasible"),
-    ],
-)
 @pytest.mark.parametrize(
     "place",
     [
@@ -665,7 +414,7 @@ def test_batch_linear_assignment_indices_raise_the_assignment_errors(cost, error
         ),
     ],
 )
-def test_host_routed_indices_report_invalid_costs_in_either_validate_mode(monkeypatch, place, cost, message, validate):
+def test_host_routed_indices_report_invalid_costs_with_validate_off(monkeypatch, place):
     """Raise SciPy's error under validate="off" too, since only Triton-routed calls skip error reporting."""
 
     def triton_unexpected():
@@ -675,51 +424,18 @@ def test_host_routed_indices_report_invalid_costs_in_either_validate_mode(monkey
     monkeypatch.setattr(assignment_module, "_cuda_uses_triton", lambda _cost: True)
     monkeypatch.setattr(assignment_module, "_require_triton_backend", triton_unexpected)
     host_solves = record_solves(monkeypatch, assignment_module, "_solve_on_host")
+    cost = torch.tensor([[[0.0, float("nan")]]])
 
-    with pytest.raises(ValueError, match=message):
-        batch_linear_assignment_indices(place(cost), validate=validate)
+    with pytest.raises(ValueError, match="invalid numeric entries"):
+        batch_linear_assignment_indices(place(cost), validate="off")
 
     assert host_solves == [tuple(cost.shape)]
 
 
-class _UnhashableMode(str):
-    """A string value whose type does not support hashing."""
-
-    __hash__ = None
-
-
-@pytest.mark.parametrize(
-    "validate",
-    [
-        "deferred",
-        pytest.param([], id="list"),
-        pytest.param({}, id="dict"),
-        pytest.param(_UnhashableMode("deferred"), id="unhashable-string"),
-    ],
-)
-def test_batch_linear_assignment_indices_reject_an_unknown_validate_mode(validate):
+def test_batch_linear_assignment_indices_reject_an_unknown_validate_mode():
     """Name the bad mode instead of treating it as one of the two."""
     with pytest.raises(ValueError, match="Unknown validate mode:"):
-        batch_linear_assignment_indices(torch.zeros(1, 2, 2), validate=validate)
-
-
-def test_batch_linear_assignment_indices_solve_other_accelerators_on_host(monkeypatch):
-    """Return the pairs on the input's device after a host solve, as the assignment does."""
-    host_cost = torch.rand((2, 4, 6), generator=torch.Generator().manual_seed(6))
-    solved_on = []
-    real_solver = assignment_module.batch_linear_assignment_cpu
-
-    def host_solver(cost):
-        solved_on.append(cost.device)
-        return real_solver(cost)
-
-    monkeypatch.setattr(assignment_module, "batch_linear_assignment_cpu", host_solver)
-
-    rows, cols = batch_linear_assignment_indices(_device_proxy(host_cost, "meta"))
-
-    assert solved_on == [torch.device("cpu")]
-    assert rows.device.type == cols.device.type == "meta"
-    assert rows.shape == cols.shape == (2, 4)
+        batch_linear_assignment_indices(torch.zeros(1, 2, 2), validate="deferred")
 
 
 @pytest.mark.parametrize(

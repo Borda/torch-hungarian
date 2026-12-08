@@ -1,45 +1,10 @@
-"""Triton implementation of batched rectangular linear assignment.
+"""Private Triton backend for batched rectangular linear assignment.
 
-Purpose:
-    Provide the private CUDA implementation selected by ``assignment.py`` on
-    supported Linux NVIDIA systems. The module owns no public dispatch policy;
-    importing it is deliberately deferred until the caller has established that
-    CUDA, the Torch version, and the GPU capability are eligible.
-
-Scope:
-    One Triton program solves one batch item. The program is intentionally
-    correctness-first: outer augmenting-path steps remain sequential while each
-    current set of candidate columns is processed as a masked lane vector.
-    Per-search state remains program-local. The row and column counts are compile-time
-    constants. Kernel variants also depend on target, dtype, pointer alignment, warp count,
-    and output mode, including orientation for pair output. Batch size is not a compile key.
-    Each program uses row offsets only when every finite subtraction is safe. Barriers order
-    cross-lane workspace reads and writes for both one-warp and multi-warp launches. The
-    traversal order reproduces the legacy CUDA and SciPy rectangular-LSAP algorithm.
-
-Usage:
-    ``batch_linear_assignment(cuda_cost)`` accepts a three-dimensional CUDA
-    cost tensor and returns the stable public ``(B, W)`` long assignment shape.
-    The optional validation setting is private benchmark instrumentation; normal
-    dispatch always uses the default full validation.
-
-Outputs:
-    The kernel writes assignment and temporary Torch workspaces on the input
-    device. The wrapper returns worker-to-task indices, using ``-1`` for an
-    unmatched worker, and raises ordinary ``ValueError`` exceptions for invalid
-    numeric values or infeasible matrices.
-
-Failure:
-    The kernel's row pre-pass sets bit 1 of one batch-wide flag when it sees NaN or negative
-    infinity, and a failed GPU program sets bit 0. The checked wrapper reads the flag once
-    after the launch and raises for an invalid entry first, then for an infeasible problem.
-    Triton import, compilation, and GPU execution failures are not swallowed because they do
-    not mean the optional dependency is merely absent.
-
-Used by:
-    ``torch_linear_assignment.assignment.batch_linear_assignment_cuda``. The
-    module is private so its benchmark validation switch and workspace layout do
-    not become part of the package API.
+``assignment.py`` imports this module only on an eligible Linux CUDA host, and its public functions check
+rank, dtype and ``validate`` before calling the two solves here. One Triton program solves one problem in
+the traversal order of SciPy's rectangular algorithm; row and column counts are compile-time constants,
+batch size is not. The kernel flags NaN, negative infinity and infeasible problems; ``validation="full"``
+reads that flag once after the launch and raises, ``"off"`` skips the read.
 """
 
 from typing import Literal
@@ -48,8 +13,7 @@ import torch
 import triton
 import triton.language as tl
 
-ValidationMode = Literal["full", "off", "nonfinite_only", "infeasibility_flag_only"]
-_VALIDATION_MODES: frozenset[str] = frozenset({"full", "off", "nonfinite_only", "infeasibility_flag_only"})
+ValidationMode = Literal["full", "off"]
 
 
 @triton.jit
@@ -315,19 +279,6 @@ def _linear_assignment_kernel(
             tl.store(pair_columns + lane, assigned_column.to(tl.int64), mask=row_mask)
 
 
-def _validate_mode(validation: ValidationMode) -> None:
-    """Reject an unsupported private validation configuration."""
-    if validation not in _VALIDATION_MODES:
-        raise ValueError(f"Unknown Triton validation mode: {validation!r}.")
-
-
-def _solver_cost_dtype(cost: torch.Tensor) -> torch.Tensor:
-    """Preserve float64 costs and promote every other solver input to float32."""
-    if cost.dtype == torch.float64:
-        return cost
-    return cost.to(torch.float32)
-
-
 def _empty_assignment(cost: torch.Tensor) -> torch.Tensor:
     """Return the public assignment shape without launching a zero-size kernel."""
     batch_size, workers, _ = cost.shape
@@ -426,24 +377,11 @@ def _solve(
     if validation != "off":
         # One read serves both checks: bit 1 is an invalid entry, bit 0 an infeasible problem.
         flags = int(infeasible.item())
-        if flags & 2 and validation in {"full", "nonfinite_only"}:
+        if flags & 2:
             raise ValueError("matrix contains invalid numeric entries")
-        if flags & 1 and validation in {"full", "infeasibility_flag_only"}:
+        if flags & 1:
             raise ValueError("cost matrix is infeasible")
     return col4row.view(batch_size, rows), row4col.view(batch_size, columns)
-
-
-def _prepare(cost: torch.Tensor, validation: ValidationMode) -> torch.Tensor:
-    """Check a CUDA cost and return it in the solver dtype; private modes never permit complex input."""
-    _validate_mode(validation)
-    if cost.ndim != 3:
-        raise ValueError("Need 3-dimensional tensor with shape (B, W, T).")
-    if not cost.is_cuda:
-        raise ValueError("Triton linear assignment requires a CUDA tensor.")
-    if cost.is_complex():
-        raise TypeError("Complex costs are not supported.")
-    # The kernel checks for NaN and negative infinity; `_solve` reads the result with the infeasibility flag.
-    return _solver_cost_dtype(cost)
 
 
 def _solve_oriented(
@@ -451,9 +389,11 @@ def _solve_oriented(
 ) -> tuple[torch.Tensor, torch.Tensor, bool]:
     """Solve with the smaller side as rows; return its row and column maps and whether the cost was tall.
 
-    ``pairs`` is forwarded to the kernel, which then writes the caller's row-sorted pairs into it.
+    Float64 costs are solved in float64 and every other dtype in float32. ``pairs`` is forwarded to the
+    kernel, which then writes the caller's row-sorted pairs into it.
     """
     _, workers, tasks = cost.shape
+    cost = cost if cost.dtype == torch.float64 else cost.to(torch.float32)
     with torch.amp.autocast("cuda", enabled=False):
         if tasks < workers:
             # Rows are tasks here: `col4row` names each task's worker and `row4col` each worker's task.
@@ -468,8 +408,7 @@ def batch_linear_assignment(
     *,
     validation: ValidationMode = "full",
 ) -> torch.Tensor:
-    """Solve real CUDA costs; private validation modes never permit complex input."""
-    cost = _prepare(cost, validation)
+    """Solve a checked real CUDA cost and return the ``(B, W)`` long assignment, ``-1`` for an unmatched worker."""
     batch_size, workers, tasks = cost.shape
     if batch_size == 0 or workers == 0 or tasks == 0:
         return _empty_assignment(cost)
@@ -484,8 +423,7 @@ def batch_linear_assignment_indices(
     *,
     validation: ValidationMode = "full",
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Solve real CUDA costs and return row-sorted ``(rows, cols)`` of static shape ``(B, min(W, T))``."""
-    cost = _prepare(cost, validation)
+    """Solve a checked real CUDA cost and return row-sorted ``(rows, cols)`` of static shape ``(B, min(W, T))``."""
     batch_size, workers, tasks = cost.shape
     if batch_size == 0 or workers == 0 or tasks == 0:
         empty = torch.zeros((batch_size, min(workers, tasks)), dtype=torch.long, device=cost.device)
