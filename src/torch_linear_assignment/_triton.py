@@ -91,17 +91,11 @@ def _linear_assignment_kernel(
     # If any row is unsafe, keep the original search arithmetic for the whole matrix.
     can_reduce = True
     invalid = False
-    # A short pre-pass is unrolled so the compiler can overlap the independent row reductions.
-    if NUM_ROWS <= 64:
-        for reduce_row in tl.static_range(NUM_ROWS):
-            row_ok, row_invalid = _prepass_row(cost, rowmin, reduce_row, lane, column_mask, NUM_COLUMNS)
-            can_reduce = can_reduce & row_ok
-            invalid = invalid | row_invalid
-    else:
-        for reduce_row in tl.range(0, NUM_ROWS, num_stages=1):
-            row_ok, row_invalid = _prepass_row(cost, rowmin, reduce_row, lane, column_mask, NUM_COLUMNS)
-            can_reduce = can_reduce & row_ok
-            invalid = invalid | row_invalid
+    # A runtime loop, so the generated code does not grow with the row count.
+    for reduce_row in tl.range(0, NUM_ROWS, num_stages=1):
+        row_ok, row_invalid = _prepass_row(cost, rowmin, reduce_row, lane, column_mask, NUM_COLUMNS)
+        can_reduce = can_reduce & row_ok
+        invalid = invalid | row_invalid
     # Bit 1 of the shared flag marks a NaN or negative-infinite entry; the host reads it with bit 0.
     tl.atomic_or(infeasible, 2, mask=invalid, sem="relaxed", scope="gpu")
     # Order workspace initialization and row minima before the search's cross-lane reads.
