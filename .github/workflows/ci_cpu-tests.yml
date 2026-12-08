@@ -143,8 +143,8 @@ jobs:
       env:
         REPO: ${{ github.repository }}
         REF: ${{ github.sha }}
+      shell: python
       run: |
-        python - <<'PY'
         import glob, os, sys, zipfile
         from email import message_from_string
         from pathlib import Path
@@ -162,7 +162,6 @@ jobs:
         # A second rewrite finds the destinations the parser still sees as relative; code and comments do not count.
         _, left = absolutize(description, repo, ref, Path.cwd())
         assert not left, f"relative links survived in {wheel}: {[target for target, _ in left]}"
-        PY
 
     - name: Upload distributions
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
