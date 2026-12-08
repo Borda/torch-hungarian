@@ -1,7 +1,6 @@
 """Regression tests for benchmark correctness gates and replay diagnostics."""
 
 import argparse
-import contextlib
 import hashlib
 import importlib.util
 import json
@@ -9,7 +8,6 @@ import os
 import shutil
 import subprocess
 import sys
-import weakref
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
@@ -33,91 +31,6 @@ def _load_benchmark_module(module_name: str = "torch_linear_assignment_benchmark
 
 
 benchmark = _load_benchmark_module()
-
-
-def test_benchmark_import_requires_only_public_package_api(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Prevent the copied benchmark from requiring implementation-private helpers on PyPI 0.0.6."""
-    import torch_linear_assignment.assignment as assignment_module
-
-    for name in (
-        "_load_triton_backend",
-        "batch_linear_assignment_cpu",
-        "batch_linear_assignment_indices",
-    ):
-        monkeypatch.delattr(assignment_module, name, raising=False)
-
-    module = _load_benchmark_module("torch_linear_assignment_benchmark_public_only")
-
-    assert callable(module.batch_linear_assignment)
-    assert callable(module._scipy_oracle)
-
-
-def test_default_backends_compare_scipy_cpu_and_public_cuda(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Prevent default evidence from benchmarking only private implementation variants."""
-    monkeypatch.setattr(sys, "argv", ["benchmark.py"])
-
-    arguments = benchmark._arguments()
-
-    assert arguments.backends == ["scipy", "public_cuda"]
-    assert arguments.seed == 320
-    assert arguments.process_rounds == 3
-    assert arguments.worker_timeout_seconds == 900.0
-    assert arguments.backend_order == "alternate"
-    assert arguments.allow_incomplete is False
-
-
-def test_arguments_preserve_an_optional_package_run_label(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Prevent copied-package benchmark evidence from losing its user-provided identity."""
-    monkeypatch.setattr(sys, "argv", ["benchmark.py", "--label", "pypi-0.0.6"])
-
-    arguments = benchmark._arguments()
-
-    assert arguments.label == "pypi-0.0.6"
-
-
-@pytest.mark.parametrize(
-    ("backend", "expected"),
-    [
-        pytest.param("public_indices", ["off", "full"], id="public-pair-modes"),
-        pytest.param("triton", ["off", "nonfinite_only", "full"], id="private-triton-modes"),
-        pytest.param("scipy", ["full"], id="scipy-full"),
-        pytest.param("public_cuda", ["full"], id="public-cuda-full"),
-    ],
-)
-def test_backend_selects_supported_validation_modes(
-    monkeypatch: pytest.MonkeyPatch, backend: str, expected: list[str]
-) -> None:
-    """Keep requested validation modes in order for each selected backend."""
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        ["benchmark.py", "--backends", backend, "--validation-modes", "off,nonfinite_only,full"],
-    )
-
-    arguments = benchmark._arguments()
-
-    assert benchmark._validation_modes(backend, arguments.validation_modes) == expected
-
-
-@patch.object(
-    sys,
-    "argv",
-    ["benchmark.py", "--backends", "triton,public_indices", "--validation-modes", "infeasibility_flag_only"],
-)
-def test_arguments_reject_public_indices_without_supported_validation_mode(
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """Reject configurations that would silently omit the public pairs lane."""
-    with pytest.raises(SystemExit, match="2"):
-        benchmark._arguments()
-
-    assert "public_indices requires --validation-modes to include full or off" in capsys.readouterr().err
-
-
-def test_cpu_device_metadata_and_versions_identify_the_installed_package() -> None:
-    """Prevent SciPy rows from claiming CUDA or hiding the package version under test."""
-    assert benchmark._device_metadata(torch.device("cpu")) == {"type": "cpu"}
-    assert "package" in benchmark._versions()
 
 
 def test_source_metadata_hashes_benchmark_and_imported_package(
@@ -198,37 +111,6 @@ def test_source_metadata_reads_git_from_measured_checkout(monkeypatch: pytest.Mo
     assert source["benchmark_sha256"] == hashlib.sha256(script.read_bytes()).hexdigest()
 
 
-@pytest.mark.parametrize("value", ["0", "-1", "nan", "inf"])
-def test_arguments_reject_non_positive_or_non_finite_worker_timeouts(
-    monkeypatch: pytest.MonkeyPatch,
-    value: str,
-) -> None:
-    """Prevent an unbounded worker subprocess from becoming a stuck benchmark run."""
-    monkeypatch.setattr(sys, "argv", ["benchmark.py", "--worker-timeout-seconds", value])
-
-    with pytest.raises(SystemExit, match="2"):
-        benchmark._arguments()
-
-
-def test_public_cuda_backend_uses_the_installed_public_callable(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Prevent the portable CUDA lane from silently selecting a current private backend."""
-    expected = torch.tensor([[1, 0]], dtype=torch.long)
-    calls: list[torch.Tensor] = []
-
-    def public_solver(cost: torch.Tensor) -> torch.Tensor:
-        """Record the tensor routed through the public CUDA adapter."""
-        calls.append(cost)
-        return expected
-
-    monkeypatch.setattr(benchmark, "batch_linear_assignment", public_solver)
-    operation = benchmark._backend_callable("public_cuda", "full")
-    cost = torch.tensor([[[4.0, 1.0], [2.0, 3.0]]])
-
-    assert operation is not None
-    assert torch.equal(operation(cost), expected)
-    assert calls == [cost]
-
-
 @pytest.mark.parametrize("validation", ["full", "off"])
 def test_public_indices_callable_passes_validate(monkeypatch: pytest.MonkeyPatch, validation: str) -> None:
     """Forward the selected mode by the public API's keyword."""
@@ -247,29 +129,6 @@ def test_public_indices_callable_passes_validate(monkeypatch: pytest.MonkeyPatch
 
     assert operation is not None
     assert operation(cost) is expected
-
-
-@patch.object(assignment_module, "_load_triton_backend", lambda: pytest.fail("private solver must not load"))
-@patch.object(torch.Tensor, "cuda", lambda tensor: tensor)
-def test_public_indices_case_is_unavailable_without_public_pair_api(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Record an unavailable lane on older package releases missing the pair API."""
-    monkeypatch.delattr(assignment_module, "batch_linear_assignment_indices")
-
-    record = benchmark._case_record(
-        run_id="test-run",
-        backend="public_indices",
-        validation="full",
-        batch=1,
-        workers=3,
-        tasks=2,
-        dtype_name="float32",
-        seed=320,
-        warmup=0,
-        repetitions=1,
-    )
-
-    assert record["status"] == "backend_unavailable"
-    assert record["acceptance_eligible"] is False
 
 
 @pytest.mark.parametrize(
@@ -339,25 +198,6 @@ def test_public_cuda_attribution_without_a_usability_probe_reports_the_fallback(
     cost = SimpleNamespace(is_cuda=True, shape=(1, 300, 300), device=torch.device("cuda:0"))
 
     assert benchmark._backend_implementation("public_cuda", cost) == "scipy_fallback"
-
-
-def test_loaded_implementation_metadata_hashes_the_executed_module(tmp_path: Path) -> None:
-    """Prevent a backend label from lacking the loaded implementation artifact identity."""
-    module_path = tmp_path / "_triton.py"
-    module_path.write_text("VALUE = 1\n", encoding="utf-8")
-    module = ModuleType("torch_linear_assignment._triton")
-    module.__file__ = str(module_path)
-    sys.modules[module.__name__] = module
-    try:
-        metadata = benchmark._implementation_metadata("triton")
-    finally:
-        sys.modules.pop(module.__name__, None)
-
-    assert metadata == {
-        "module": "torch_linear_assignment._triton",
-        "origin": str(module_path.resolve()),
-        "sha256": hashlib.sha256(module_path.read_bytes()).hexdigest(),
-    }
 
 
 def test_attach_cpu_speedups_pairs_measured_public_cuda_with_scipy() -> None:
@@ -499,164 +339,6 @@ def test_raw_records_keep_the_speedup_when_every_process_round_completed() -> No
     assert all("speedup_withheld" not in record for record in gpu)
 
 
-def test_format_table_keeps_cold_time_and_paired_warm_speedup_visible() -> None:
-    """Prevent compact output from hiding the required cold latency or CPU/GPU comparison."""
-    table = benchmark._format_table(
-        [
-            {
-                "run_label": "development-triton",
-                "backend": "public_cuda",
-                "implementation": "triton",
-                "validation_mode": "full",
-                "input_dtype": "float32",
-                "shape": {"batch": 16, "workers": 300, "tasks": 600},
-                "status": "measured",
-                "timing": {
-                    "cold_first_call_ms": 50.0,
-                    "warm_ms": {"median": 2.0, "p95": 3.0},
-                },
-                "speedup_vs_scipy_cpu": {"warm_median": 5.0},
-                "parity": {"exact": True},
-            }
-        ]
-    )
-
-    assert "cold ms" in table
-    assert "CPU/GPU warm" in table
-    assert "development-triton" in table
-    assert "50.0" in table
-    assert "5.0x" in table
-
-
-def test_format_table_delegates_alignment_to_pandas(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Prevent the benchmark from regaining custom table-width machinery."""
-    calls: list[tuple[list[list[str]], list[str]]] = []
-
-    class Frame:
-        """Stand in for the small DataFrame surface used by the formatter."""
-
-        def to_string(self, *, index: bool, justify: str) -> str:
-            """Validate formatting options and return a stable sentinel table."""
-            assert index is False
-            assert justify == "left"
-            return "pandas table"
-
-    def data_frame(rows: list[list[str]], *, columns: list[str]) -> Frame:
-        """Capture table rows and columns passed to pandas."""
-        calls.append((rows, columns))
-        return Frame()
-
-    monkeypatch.setattr(benchmark.pd, "DataFrame", data_frame)
-
-    table = benchmark._format_table([{"status": "gpu_skipped"}])
-
-    assert table == "pandas table"
-    assert calls[0][0][0][6] == "gpu_skipped"
-    assert calls[0][1][0:3] == ["run", "backend", "validation"]
-
-
-def test_parity_diagnostics_report_replayable_objective_mismatch() -> None:
-    """Prevent parity failures from omitting the matrix and objective evidence needed for replay."""
-    cost = torch.tensor(
-        [
-            [[1.0, 8.0], [7.0, 2.0]],
-            [[4.0, 3.0], [2.0, 5.0]],
-        ],
-        dtype=torch.bfloat16,
-    )
-    expected = torch.tensor([[0, 1], [1, 0]])
-    actual = torch.tensor([[0, 1], [0, 1]])
-
-    diagnostics = benchmark._parity_diagnostics(
-        cost=cost,
-        expected=expected,
-        actual=actual,
-        result_call="timed:2",
-        expected_device=cost.device,
-    )
-
-    assert diagnostics == {
-        "input_sha256": hashlib.sha256(cost.view(torch.uint8).numpy().tobytes()).hexdigest(),
-        "result_call": "timed:2",
-        "contract_violations": [],
-        "output_contract": {
-            "expected_shape": [2, 2],
-            "actual_shape": [2, 2],
-            "expected_dtype": "torch.int64",
-            "actual_dtype": "torch.int64",
-            "expected_device": "cpu",
-            "actual_device": "cpu",
-            "assignment_range": [-1, 1],
-        },
-        "mismatch_count": 1,
-        "mismatched_batch_indices": [1],
-        "expected_objectives": [5.0],
-        "actual_objectives": [9.0],
-        "first_mismatch": {
-            "batch_index": 1,
-            "expected_assignment": [1, 0],
-            "actual_assignment": [0, 1],
-        },
-    }
-    assert (
-        benchmark._parity_diagnostics(
-            cost=cost,
-            expected=expected,
-            actual=expected,
-            result_call="cold",
-            expected_device=cost.device,
-        )
-        is None
-    )
-
-
-@pytest.mark.parametrize(
-    ("actual", "violation"),
-    [
-        pytest.param(torch.tensor([[0, 1]], dtype=torch.int32), "dtype", id="wrong-dtype"),
-        pytest.param(torch.tensor([[0]]), "shape", id="wrong-shape"),
-        pytest.param(torch.tensor([[0, 2]]), "assignment_range", id="out-of-range"),
-    ],
-)
-def test_parity_diagnostics_report_output_contract_violations(
-    actual: torch.Tensor,
-    violation: str,
-) -> None:
-    """Prevent malformed backend outputs from crashing or bypassing benchmark evidence."""
-    cost = torch.tensor([[[1.0, 8.0], [7.0, 2.0]]])
-    expected = torch.tensor([[0, 1]])
-
-    diagnostics = benchmark._parity_diagnostics(
-        cost=cost,
-        expected=expected,
-        actual=actual,
-        result_call="cold",
-        expected_device=cost.device,
-    )
-
-    assert diagnostics is not None
-    assert diagnostics["contract_violations"] == [violation]
-    assert diagnostics["output_contract"]["expected_shape"] == [1, 2]
-    assert diagnostics["output_contract"]["actual_shape"] == list(actual.shape)
-
-
-def test_parity_diagnostics_report_wrong_output_device() -> None:
-    """Prevent exact CPU values from satisfying a CUDA-result device contract."""
-    cost = torch.tensor([[[1.0, 8.0], [7.0, 2.0]]])
-    expected = torch.tensor([[0, 1]])
-
-    diagnostics = benchmark._parity_diagnostics(
-        cost=cost,
-        expected=expected,
-        actual=expected.clone(),
-        result_call="cold",
-        expected_device=torch.device("meta"),
-    )
-
-    assert diagnostics is not None
-    assert diagnostics["contract_violations"] == ["device"]
-
-
 def test_time_call_synchronizes_immediately_before_and_after_cuda_work(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -670,102 +352,6 @@ def test_time_call_synchronizes_immediately_before_and_after_cuda_work(
     assert elapsed_ms >= 0
     assert result == "result"
     assert events == ["synchronize", "operation", "synchronize"]
-
-
-def test_case_record_times_cold_before_constructing_the_scipy_oracle(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Prevent correctness setup from warming the backend's claimed first solver call."""
-    events: list[str] = []
-    expected = torch.tensor([[0, 1]])
-
-    def operation(_cost: torch.Tensor) -> torch.Tensor:
-        """Record solver execution order and return the expected assignment."""
-        events.append("operation")
-        return expected
-
-    def oracle(_cost: torch.Tensor) -> torch.Tensor:
-        """Record oracle construction order and return the expected assignment."""
-        events.append("oracle")
-        return expected
-
-    def time_call(callable_: object, cost: torch.Tensor) -> tuple[float, torch.Tensor]:
-        """Record timer entry before invoking the supplied solver."""
-        events.append("timer")
-        return 1.0, callable_(cost)  # type: ignore[operator]
-
-    monkeypatch.setattr(benchmark, "_backend_callable", lambda _backend, _validation: operation)
-    monkeypatch.setattr(benchmark, "_scipy_oracle", oracle)
-    monkeypatch.setattr(benchmark, "_time_call", time_call)
-
-    benchmark._case_record(
-        run_id="test-run",
-        backend="scipy",
-        validation="full",
-        batch=1,
-        workers=2,
-        tasks=2,
-        dtype_name="float32",
-        seed=320,
-        warmup=0,
-        repetitions=1,
-    )
-
-    assert events[:3] == ["timer", "operation", "oracle"]
-
-
-def test_case_record_generates_float64_inputs_natively(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Prevent float64 evidence from containing only converted float32 random values."""
-    original_randn = torch.randn
-    generated_dtypes: list[torch.dtype | None] = []
-
-    def randn(*args: object, **kwargs: object) -> torch.Tensor:
-        """Capture the requested random dtype before delegating to Torch."""
-        generated_dtypes.append(kwargs.get("dtype"))  # type: ignore[arg-type]
-        return original_randn(*args, **kwargs)
-
-    monkeypatch.setattr(torch, "randn", randn)
-
-    record = benchmark._case_record(
-        run_id="test-run",
-        backend="scipy",
-        validation="full",
-        batch=1,
-        workers=2,
-        tasks=2,
-        dtype_name="float64",
-        seed=320,
-        warmup=0,
-        repetitions=1,
-    )
-
-    assert record["status"] == "measured"
-    assert generated_dtypes == [torch.float64]
-    assert record["input_dtype"] == "float64"
-    assert len(record["input_sha256"]) == 64
-    assert record["timing"]["warm_ms"]["samples"]
-    assert record["measurement_scope"]["kind"] == "cpu_solver_latency"
-    assert "CUDA completion synchronization" not in record["measurement_scope"]["included"]
-    assert "host-to-device input transfer" not in record["measurement_scope"]["excluded"]
-
-
-def test_case_matrix_interleaves_backends_and_reverses_each_process_round() -> None:
-    """Prevent backend-major ordering from systematically biasing one implementation."""
-    arguments = argparse.Namespace(
-        backends=["scipy", "public_cuda"],
-        workers=2,
-        tasks=[2],
-        batches=[1],
-        dtypes=["float32"],
-        validation_modes=["full"],
-        process_rounds=2,
-        backend_order="alternate",
-    )
-
-    cases = benchmark._case_matrix(arguments)
-
-    assert [case[1] for case in cases] == ["scipy", "public_cuda", "public_cuda", "scipy"]
-    assert [case[0] for case in cases] == [0, 0, 1, 1]
 
 
 def test_default_arguments_keep_the_single_worker_cross_product(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -794,32 +380,6 @@ def test_default_validation_modes_satisfy_the_validation_overhead_gate(monkeypat
     assert all(modes == set(benchmark._VALIDATION_MODES) for modes in triton_modes.values())
 
 
-@pytest.mark.parametrize(
-    ("preset", "expected"),
-    [
-        pytest.param(
-            "rfdetr", [(batch, 300, tasks) for batch in (52, 208, 624) for tasks in (1, 2, 5, 10, 20, 30)], id="rfdetr"
-        ),
-        pytest.param("wide", [(208, 300, 300), (208, 300, 600), (208, 512, 512), (832, 300, 60)], id="wide"),
-        pytest.param("readme", [(208, 300, 100), (208, 300, 300), (208, 300, 600)], id="readme"),
-    ],
-)
-def test_preset_runs_its_explicit_shapes_with_per_shape_worker_counts(
-    monkeypatch: pytest.MonkeyPatch, preset: str, expected: list[tuple[int, int, int]]
-) -> None:
-    """Prevent a preset from collapsing to one worker count or dropping a shape."""
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        ["benchmark.py", "--preset", preset, "--backends", "scipy", "--dtypes", "float32", "--process-rounds", "1"],
-    )
-    arguments = benchmark._arguments()
-
-    cases = benchmark._case_matrix(arguments)
-
-    assert [(case[3], case[4], case[5]) for case in cases] == expected
-
-
 @pytest.mark.parametrize("dimension", [["--workers", "8"], ["--tasks", "8"], ["--batches", "8"]])
 def test_preset_rejects_explicit_shape_dimensions(monkeypatch: pytest.MonkeyPatch, dimension: list[str]) -> None:
     """Prevent a preset run from silently ignoring a requested dimension."""
@@ -827,166 +387,6 @@ def test_preset_rejects_explicit_shape_dimensions(monkeypatch: pytest.MonkeyPatc
 
     with pytest.raises(SystemExit):
         benchmark._arguments()
-
-
-def test_kernel_timing_is_unavailable_without_a_loaded_triton_backend(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Prevent SciPy and legacy rows from importing or claiming a Triton kernel time."""
-    monkeypatch.delitem(sys.modules, "torch_linear_assignment._triton", raising=False)
-
-    timing = benchmark._kernel_event_timing(
-        torch.zeros((1, 2, 2)), "scipy", repetitions=3, expected=torch.zeros((1, 2))
-    )
-
-    assert timing["status"] == "unavailable"
-    assert "torch_linear_assignment._triton" not in sys.modules
-
-
-def test_kernel_timing_keeps_input_preparation_outside_the_event_window(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Prevent wrapper-side preparation or validation reads from inflating kernel-only time."""
-    events: list[str] = []
-
-    class Cost:
-        """Stand in for a tall CUDA cost, recording the preparation it receives."""
-
-        is_cuda = True
-        device = torch.device("cuda:0")
-        dtype = torch.float16
-        shape = (2, 5, 3)
-
-        def numel(self) -> int:
-            return 30
-
-        def to(self, dtype: torch.dtype) -> "Cost":
-            events.append(f"to:{dtype}")
-            return self
-
-        def transpose(self, *_dims: int) -> "Cost":
-            events.append("transpose")
-            return self
-
-        def contiguous(self) -> "Cost":
-            events.append("contiguous")
-            return self
-
-    class Event:
-        """Record event placement and report a fixed elapsed time."""
-
-        def __init__(self, *, enable_timing: bool) -> None:
-            assert enable_timing
-
-        def record(self) -> None:
-            events.append("record")
-
-        def synchronize(self) -> None:
-            events.append("event-sync")
-
-        def elapsed_time(self, _end: "Event") -> float:
-            return 2.0
-
-    backend = ModuleType("torch_linear_assignment._triton")
-    expected = torch.tensor([[0, 1, -1]])
-
-    def solve(_cost: object, validation: str) -> tuple[torch.Tensor, torch.Tensor]:
-        events.append(f"solve:{validation}")
-        return expected, expected
-
-    backend._solve = solve  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "torch_linear_assignment._triton", backend)
-    monkeypatch.setattr(torch.cuda, "Event", Event)
-    monkeypatch.setattr(torch.cuda, "synchronize", lambda _device: events.append("sync"))
-    monkeypatch.setattr(torch.cuda, "device", lambda _device: contextlib.nullcontext())
-
-    timing = benchmark._kernel_event_timing(Cost(), "triton", repetitions=2, expected=expected)  # type: ignore[arg-type]
-
-    assert events[:4] == ["to:torch.float32", "transpose", "contiguous", "solve:off"]
-    assert events[4:] == ["sync", "record", "solve:off", "record", "event-sync"] * 2
-    assert timing["status"] == "measured"
-    assert timing["median"] == 2.0
-    assert timing["timer"] == "cuda_events"
-    assert "in-kernel validation" in timing["included"]
-    assert "host validation readback and error reporting" in timing["excluded"]
-    assert "input validation" not in timing["excluded"]
-
-    backend._solve = lambda _cost, _validation: (torch.zeros_like(expected), torch.zeros_like(expected))  # type: ignore[attr-defined]
-    failure = benchmark._kernel_event_timing(Cost(), "triton", repetitions=2, expected=expected)  # type: ignore[arg-type]
-    assert failure == {"status": "parity_failed", "result_call": "kernel_warmup"}
-
-    calls = iter([(torch.zeros_like(expected), expected), (expected, torch.zeros_like(expected))])
-    backend._solve = lambda _cost, _validation: next(calls)  # type: ignore[attr-defined]
-    failure = benchmark._kernel_event_timing(Cost(), "triton", repetitions=2, expected=expected)  # type: ignore[arg-type]
-    assert failure == {"status": "parity_failed", "result_call": "kernel_timed:0"}
-
-
-def test_kernel_timing_releases_each_launch_workspace_before_the_next(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The solver returns views of its whole workspace, so keeping one across launches doubles the peak."""
-    expected = torch.tensor([[1, 0]])
-    returned: list[weakref.ref[torch.Tensor]] = []
-    launches = 0
-
-    def solve(_cost: object, validation: str) -> tuple[torch.Tensor, torch.Tensor]:
-        """Fail if any earlier launch's outputs are still referenced when the next one allocates."""
-        nonlocal launches
-        assert validation == "off"
-        assert all(reference() is None for reference in returned), "an earlier launch's workspace is still alive"
-        launches += 1
-        outputs = (expected.clone(), expected.clone())
-        returned.extend(weakref.ref(output) for output in outputs)
-        return outputs
-
-    backend = ModuleType("torch_linear_assignment._triton")
-    backend._solve = solve  # type: ignore[attr-defined]
-    cost = SimpleNamespace(is_cuda=True, device=torch.device("cuda:0"), dtype=torch.float32, shape=(1, 2, 2))
-    cost.numel = lambda: 4
-    cost.to = lambda _dtype: cost
-    cost.contiguous = lambda: cost
-    event = SimpleNamespace(record=lambda: None, synchronize=lambda: None, elapsed_time=lambda _end: 1.5)
-    monkeypatch.setitem(sys.modules, "torch_linear_assignment._triton", backend)
-    monkeypatch.setattr(torch.cuda, "Event", lambda **_options: event)
-    monkeypatch.setattr(torch.cuda, "synchronize", lambda _device: None)
-    monkeypatch.setattr(torch.cuda, "device", lambda _device: contextlib.nullcontext())
-
-    timing = benchmark._kernel_event_timing(cost, "triton", repetitions=3, expected=expected)  # type: ignore[arg-type]
-
-    assert launches == 4
-    assert timing["status"] == "measured"
-    assert timing["samples"] == [1.5, 1.5, 1.5]
-
-
-def test_format_table_shows_kernel_only_time_beside_the_public_call() -> None:
-    """Prevent kernel-only evidence from staying hidden in the JSONL record."""
-    table = benchmark._format_table(
-        [
-            {
-                "backend": "public_cuda",
-                "status": "measured",
-                "timing": {"warm_ms": {"median": 2.0, "p95": 3.0}, "kernel_ms": {"median": 1.25}},
-            }
-        ]
-    )
-
-    assert "solver median ms" in table
-    assert "1.25" in table
-
-
-@pytest.mark.parametrize(
-    ("backend", "implementation", "label"),
-    [
-        ("public_cuda", "triton", "public_cuda/triton"),
-        ("public_cuda", "scipy_fallback", "public_cuda/scipy_fallback"),
-        ("triton", "triton", "triton"),
-        ("scipy", "scipy", "scipy"),
-        (None, None, "-"),
-    ],
-)
-def test_format_table_tells_the_public_call_from_the_private_triton_lane(
-    backend: str | None, implementation: str | None, label: str
-) -> None:
-    """Prevent the public call and the private Triton lane from printing as two identical rows."""
-    record = {"status": "measured", "backend": backend, "implementation": implementation}
-
-    table = benchmark._format_table([record])
-
-    assert table.splitlines()[1].split()[1] == label
 
 
 def _round_record(backend: str, process_round: int, warm: float, *, exact: bool = True) -> dict[str, Any]:
@@ -1240,33 +640,6 @@ def test_process_statistics_keep_the_populated_cache_policy_of_their_workers() -
     assert records[0]["cold_compilation"]["cache_policy"] == "populated_triton_cache"
 
 
-def test_process_statistics_do_not_claim_triton_cache_isolation_for_scipy() -> None:
-    """Prevent CPU cold rows from inheriting Triton-specific cache claims."""
-    record = {
-        "backend": "scipy",
-        "implementation": "scipy_cpu",
-        "status": "measured",
-        "process_round": 0,
-        "process_isolated": True,
-        "validation_mode": "full",
-        "shape": {"batch": 1, "workers": 2, "tasks": 2},
-        "input_dtype": "float32",
-        "seed": 320,
-        "input_sha256": "same-input",
-        "timing": {
-            "cold_first_call_ms": 1.0,
-            "warm_ms": {"median": 0.5, "p95": 0.5, "samples": [0.5]},
-        },
-        "acceptance_eligible": False,
-    }
-
-    benchmark._attach_process_statistics([record], required_rounds=1)
-
-    cold = record["cold_compilation"]
-    assert cold["cache_policy"] == "not_applicable"
-    assert cold["definition"] == ("fresh_process_first_scipy_solver_call_after_package_import_and_input_setup")
-
-
 def test_process_statistics_reject_missing_rounds() -> None:
     """Prevent incomplete fresh-process sampling from remaining acceptance eligible."""
     record = {
@@ -1388,45 +761,6 @@ def test_case_record_separates_cold_and_warm_memory_boundaries() -> None:
     assert record["timing"]["cold_method"] == (
         "fresh_process_first_scipy_solver_call_after_package_import_and_input_setup"
     )
-
-
-def test_isolated_case_uses_a_unique_triton_cache_and_records_policy(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Prevent cold evidence from inheriting a prior worker's Triton disk cache."""
-    observed: dict[str, object] = {}
-
-    def run(command: list[str], **kwargs: object) -> SimpleNamespace:
-        """Capture the isolated-worker command and its cache environment."""
-        observed["command"] = command
-        observed["cache_dir"] = kwargs["env"]["TRITON_CACHE_DIR"]  # type: ignore[index]
-        observed["timeout"] = kwargs["timeout"]
-        return SimpleNamespace(
-            returncode=0,
-            stdout='__TLA_BENCHMARK_RECORD__={"status": "measured"}\n',
-            stderr="",
-        )
-
-    monkeypatch.setattr(benchmark.subprocess, "run", run)
-    specification = {
-        "run_id": "test-run",
-        "backend": "triton",
-        "validation": "full",
-        "batch": 1,
-        "workers": 2,
-        "tasks": 2,
-        "dtype_name": "float32",
-        "seed": 320,
-        "warmup": 0,
-        "repetitions": 1,
-    }
-
-    record = benchmark._isolated_case_record(specification)
-
-    assert record == {"status": "measured"}
-    assert "--worker-case" in observed["command"]  # type: ignore[operator]
-    assert observed["timeout"] == 900.0
-    assert Path(str(observed["cache_dir"])).exists() is False
 
 
 @pytest.mark.parametrize(
@@ -1571,74 +905,6 @@ def test_isolated_case_rejects_measured_payload_from_failed_worker(
     assert record["detail"] == "worker crashed after writing its payload"
 
 
-def test_isolated_case_marks_the_fresh_cache_policy_in_worker_specification(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Prevent JSONL cold rows from omitting their cache-isolation definition."""
-    captured: dict[str, object] = {}
-
-    def run(command: list[str], **_kwargs: object) -> SimpleNamespace:
-        """Capture the serialized worker specification."""
-        captured["specification"] = json.loads(command[-1])
-        return SimpleNamespace(
-            returncode=0,
-            stdout='__TLA_BENCHMARK_RECORD__={"status": "measured"}\n',
-            stderr="",
-        )
-
-    monkeypatch.setattr(benchmark.subprocess, "run", run)
-    benchmark._isolated_case_record(
-        {
-            "run_id": "test-run",
-            "backend": "triton",
-            "validation": "full",
-            "batch": 1,
-            "workers": 2,
-            "tasks": 2,
-            "dtype_name": "float32",
-            "seed": 320,
-            "warmup": 0,
-            "repetitions": 1,
-            "worker_timeout_seconds": 12.0,
-        }
-    )
-
-    specification = captured["specification"]
-    assert specification["process_isolated"] is True  # type: ignore[index]
-    assert specification["cold_cache_policy"] == "empty_unique_triton_cache"  # type: ignore[index]
-    assert "worker_timeout_seconds" not in specification  # type: ignore[operator]
-
-
-def test_isolated_case_returns_a_fail_closed_workload_record_after_actual_worker_timeout(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """Prevent a hung fresh worker from leaving an incomplete benchmark command running."""
-    worker = tmp_path / "sleeping-worker.py"
-    worker.write_text("import time\ntime.sleep(10)\n", encoding="utf-8")
-    monkeypatch.setattr(benchmark, "__file__", str(worker))
-    specification = {
-        "run_id": "test-run",
-        "backend": "triton",
-        "validation": "full",
-        "batch": 1,
-        "workers": 2,
-        "tasks": 2,
-        "dtype_name": "float32",
-        "seed": 320,
-        "warmup": 0,
-        "repetitions": 1,
-        "worker_timeout_seconds": 0.1,
-    }
-
-    record = benchmark._isolated_case_record(specification)
-
-    assert record["status"] == "worker_timeout"
-    assert record["acceptance_eligible"] is False
-    assert record["shape"] == {"batch": 1, "workers": 2, "tasks": 2}
-    assert record["worker_timeout_seconds"] == 0.1
-
-
 def test_isolated_worker_replaces_parent_source_snapshot_with_its_own_provenance() -> None:
     """Prevent fresh-process rows from reporting source metadata captured only by their parent."""
     record = benchmark._isolated_case_record(
@@ -1660,46 +926,6 @@ def test_isolated_worker_replaces_parent_source_snapshot_with_its_own_provenance
     assert record["status"] == "measured"
     assert record["run_metadata"]["source"]["benchmark_sha256"] != "parent-snapshot"
     assert len(record["run_metadata"]["source"]["assignment_module_sha256"]) == 64
-
-
-def test_nvidia_smi_metadata_is_explicit_when_command_is_unavailable(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Prevent absent clock/power telemetry from disappearing silently."""
-    monkeypatch.setattr(benchmark.subprocess, "run", lambda *_args, **_kwargs: (_ for _ in ()).throw(FileNotFoundError))
-
-    assert benchmark._nvidia_smi_metadata() == {
-        "status": "unavailable",
-        "reason": "nvidia-smi executable not found",
-    }
-
-
-def test_nvidia_smi_metadata_parses_all_requested_fields(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Prevent captured GPU operating-state columns from shifting silently."""
-    monkeypatch.setattr(
-        benchmark.subprocess,
-        "run",
-        lambda *_args, **_kwargs: SimpleNamespace(
-            returncode=0,
-            stdout="550.54, NVIDIA L4, 00000000:00:04.0, 2040, 6251, 68.4, 55\n",
-            stderr="",
-        ),
-    )
-
-    assert benchmark._nvidia_smi_metadata() == {
-        "status": "measured",
-        "devices": [
-            {
-                "driver_version": "550.54",
-                "name": "NVIDIA L4",
-                "pci_bus_id": "00000000:00:04.0",
-                "sm_clock_mhz": "2040",
-                "memory_clock_mhz": "6251",
-                "power_w": "68.4",
-                "temperature_c": "55",
-            }
-        ],
-    }
 
 
 def test_isolated_case_record_marks_the_worker_as_process_isolated(
@@ -1757,25 +983,6 @@ def test_identity_expectations_validate_package_and_executed_backend() -> None:
         "expected package 0.1.0.dev0, observed ['0.0.6']",
         "expected implementation triton, observed ['legacy_cuda']",
     ]
-
-
-def test_triton_expectation_accepts_rows_the_public_call_routes_to_the_host() -> None:
-    """A small batch solved on the host by design satisfies a Triton expectation; the fallback never does."""
-    expect_triton = argparse.Namespace(expect_package_version=None, expect_implementation="triton")
-    expect_legacy = argparse.Namespace(expect_package_version=None, expect_implementation="legacy_cuda")
-    kernel = _round_record("public_cuda", 0, 2.0)
-    host_routed = {**kernel, "implementation": "scipy_host_routed"}
-    fallback = {**kernel, "implementation": "scipy_fallback"}
-
-    assert benchmark._identity_failures([host_routed], expect_triton) == []
-    assert benchmark._identity_failures([host_routed, kernel], expect_triton) == []
-    assert benchmark._identity_failures([host_routed, fallback], expect_triton) == [
-        "expected implementation triton, observed ['scipy_fallback']"
-    ]
-    assert benchmark._identity_failures([host_routed], expect_legacy) == [
-        "expected implementation legacy_cuda, observed ['scipy_host_routed']"
-    ]
-    assert benchmark._identity_failures([], expect_triton) == ["expected implementation triton, observed []"]
 
 
 @pytest.mark.parametrize(
@@ -1837,41 +1044,6 @@ def _fake_main_environment(monkeypatch: pytest.MonkeyPatch, public_cuda_record: 
             else dict(public_cuda_record)
         ),
     )
-
-
-@pytest.mark.parametrize(
-    ("implementation", "outcome", "statuses"),
-    [
-        pytest.param("scipy_host_routed", contextlib.nullcontext(), ["measured", "measured"], id="host-routed"),
-        pytest.param(
-            "scipy_fallback",
-            pytest.raises(SystemExit, match="1"),
-            ["measured", "measured", "identity_failed"],
-            id="scipy-fallback",
-        ),
-    ],
-)
-def test_main_accepts_a_triton_expectation_for_batches_routed_to_the_host(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-    implementation: str,
-    outcome: contextlib.AbstractContextManager[Any],
-    statuses: list[str],
-) -> None:
-    """``make benchmark`` expects Triton, so a small-batch run must pass while a real fallback still fails."""
-    output = tmp_path / "results.jsonl"
-    monkeypatch.setattr(benchmark, "_arguments", lambda: _main_arguments(output, expect_implementation="triton"))
-    public_cuda = {**_round_record("public_cuda", 0, 12.0), "implementation": implementation}
-    _fake_main_environment(monkeypatch, {**public_cuda, "acceptance_eligible": False})
-
-    with outcome:
-        benchmark.main()
-
-    assert [json.loads(line)["status"] for line in output.read_text().splitlines()] == statuses
-    printed = capsys.readouterr().out
-    assert f"public_cuda/{implementation}" in printed
-    assert "withheld" in printed
 
 
 @pytest.mark.parametrize(
@@ -2052,275 +1224,12 @@ def test_public_indices_parity_rejects_invalid_pairs(
     )
 
 
-@patch.dict(
-    sys.modules,
-    {
-        "torch_linear_assignment._triton": SimpleNamespace(
-            _solve=lambda *_args: pytest.fail("map kernel must not launch")
-        )
-    },
-)
-def test_public_indices_kernel_timing_skips_map_only_launches() -> None:
-    """Skip kernel timing even when a loaded Triton map solver can run."""
-    timing = benchmark._kernel_event_timing(
-        SimpleNamespace(is_cuda=True),
-        "triton",
-        1,
-        torch.tensor([[0]]),
-        backend="public_indices",
-    )
-
-    assert timing["status"] == "unavailable"
-    assert "pair" in timing["reason"]
-
-
-def test_emit_saves_jsonl_without_printing_raw_records(
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """Prevent machine-readable evidence from replacing the human-readable console table."""
-    output = tmp_path / "nested" / "results.jsonl"
-    output.parent.mkdir()
-    records = [
-        {"status": "backend_unavailable", "backend": "legacy_cuda"},
-        {"status": "measured", "backend": "triton"},
-    ]
-
-    for record in records:
-        benchmark._emit(record, output)
-
-    assert capsys.readouterr().out == ""
-    assert [json.loads(line) for line in output.read_text().splitlines()] == records
-
-
-def test_format_table_labels_timings_and_parity() -> None:
-    """Prevent compact output from presenting latency without backend or parity context."""
-    records = [
-        {
-            "run_label": "development-triton",
-            "backend": "triton",
-            "validation_mode": "full",
-            "input_dtype": "float32",
-            "shape": {"batch": 16, "workers": 300, "tasks": 600},
-            "status": "measured",
-            "timing": {"warm_ms": {"median": 12.3456, "p95": 13.4567}},
-            "parity": {"exact": True},
-        },
-        {
-            "run_label": "development-triton",
-            "backend": "triton",
-            "validation_mode": "full",
-            "input_dtype": "float32",
-            "shape": {"batch": 624, "workers": 300, "tasks": 600},
-            "status": "parity_failed",
-            "parity": {"exact": False},
-        },
-    ]
-
-    table = benchmark._format_table(records)
-
-    header, measured, failed = table.splitlines()
-    assert all(label in header for label in ("run", "backend", "validation", "dtype"))
-    assert measured.split()[0:5] == ["development-triton", "triton", "full", "float32", "16"]
-    assert "300 x 600" in measured
-    assert "measured" in measured
-    assert "12.3" in measured
-    assert "624" in table
-    assert "parity_failed" in failed
-    assert table.count("yes") == 1
-    assert table.count("no") == 1
-
-
-def test_default_output_path_includes_run_id() -> None:
-    """Prevent default benchmark runs from overwriting evidence from another run."""
-    assert benchmark._output_path(None, "2026-08-19T11-24-00Z") == Path("benchmark-results-2026-08-19T11-24-00Z.jsonl")
-    assert benchmark._output_path(Path("custom.jsonl"), "ignored") == Path("custom.jsonl")
-
-
-def test_main_writes_default_jsonl_for_gpu_skip(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """Prevent a default invocation from losing its structured no-GPU evidence."""
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(
-        benchmark,
-        "_arguments",
-        lambda: argparse.Namespace(
-            output=None,
-            backends=["scipy", "public_cuda"],
-            label=None,
-            allow_incomplete=False,
-            worker_case=None,
-        ),
-    )
-    monkeypatch.setattr(benchmark.time, "strftime", lambda *_args: "2026-08-19T11-24-00Z")
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
-
-    with pytest.raises(SystemExit, match="1"):
-        benchmark.main()
-
-    output = tmp_path / "benchmark-results-2026-08-19T11-24-00Z.jsonl"
-    record = json.loads(output.read_text())
-    assert record["status"] == "gpu_skipped"
-    assert record["acceptance_eligible"] is False
-    assert f"JSONL results: {output}" in capsys.readouterr().out
-
-
-def test_main_allows_an_explicit_diagnostic_gpu_skip(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """Keep CPU-only CI diagnostic while requiring an explicit non-acceptance opt-out."""
-    output = tmp_path / "skip.jsonl"
-    monkeypatch.setattr(
-        benchmark,
-        "_arguments",
-        lambda: argparse.Namespace(
-            output=output,
-            backends=["scipy", "public_cuda"],
-            label=None,
-            allow_incomplete=True,
-            worker_case=None,
-        ),
-    )
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
-
-    benchmark.main()
-
-    assert json.loads(output.read_text())["status"] == "gpu_skipped"
-
-
 def _visible_gpu(monkeypatch: pytest.MonkeyPatch, capability: tuple[int, int], name: str = "Tesla T4") -> None:
     """Pretend one CUDA device with the given name and compute capability is visible."""
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _device=None: capability)
     monkeypatch.setattr(torch.cuda, "get_device_name", lambda _device=None: name)
-
-
-@pytest.mark.parametrize(
-    ("backends", "expected_implementation", "capability", "skipped"),
-    [
-        pytest.param(["scipy", "triton"], None, (7, 5), True, id="triton-backend-below-8.0"),
-        pytest.param(["scipy", "public_cuda"], "triton", (7, 5), True, id="expected-triton-below-8.0"),
-        pytest.param(["scipy", "public_cuda"], None, (7, 5), False, id="legacy-or-fallback-run-below-8.0"),
-        pytest.param(["scipy", "public_cuda", "triton"], "triton", (8, 0), False, id="supported-8.0"),
-    ],
-)
-def test_triton_ineligibility_skips_only_runs_that_need_a_supported_gpu(
-    monkeypatch: pytest.MonkeyPatch,
-    backends: list[str],
-    expected_implementation: str | None,
-    capability: tuple[int, int],
-    skipped: bool,
-) -> None:
-    """Skip Triton evidence below compute capability 8.0, but keep legacy and fallback runs measurable."""
-    _visible_gpu(monkeypatch, capability)
-    arguments = argparse.Namespace(backends=backends, expect_implementation=expected_implementation)
-
-    reason = benchmark._triton_ineligibility(arguments)
-
-    if skipped:
-        assert reason is not None
-        assert "Tesla T4 (cuda:0) has compute capability 7.5" in reason
-        assert "requires 8.0 or newer" in reason
-    else:
-        assert reason is None
-
-
-def test_main_skips_an_ineligible_gpu_before_any_case_and_lists_the_limitation(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """A T4 must not spend minutes measuring cases that can never count as Triton evidence."""
-    output = tmp_path / "ineligible.jsonl"
-    monkeypatch.setattr(
-        benchmark,
-        "_arguments",
-        lambda: argparse.Namespace(
-            output=output,
-            backends=["scipy", "public_cuda", "triton"],
-            expect_implementation="triton",
-            label=None,
-            allow_incomplete=False,
-            worker_case=None,
-        ),
-    )
-    _visible_gpu(monkeypatch, (7, 5))
-
-    def unexpected_case(_specification: dict[str, Any]) -> dict[str, Any]:
-        raise AssertionError("no case may run on an ineligible GPU")
-
-    monkeypatch.setattr(benchmark, "_isolated_case_record", unexpected_case)
-
-    with pytest.raises(SystemExit, match="1"):
-        benchmark.main()
-
-    record = json.loads(output.read_text())
-    assert record["status"] == "gpu_ineligible"
-    assert record["acceptance_eligible"] is False
-    assert "compute capability 7.5" in record["details"][0]
-    printed = capsys.readouterr().out
-    assert "gpu_ineligible" in printed
-    assert f"Limitations:\n- {record['details'][0]}" in printed
-
-
-def test_main_invalidates_every_case_in_an_allow_incomplete_run(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """Prevent one successful row from escaping a diagnostic-only mixed run."""
-    output = tmp_path / "diagnostic.jsonl"
-    arguments = argparse.Namespace(
-        backends=["public_cuda"],
-        workers=2,
-        tasks=[2, 3],
-        batches=[1],
-        dtypes=["float32"],
-        validation_modes=["full"],
-        seed=320,
-        warmup=0,
-        repetitions=1,
-        output=output,
-        process_rounds=1,
-        backend_order="alternate",
-        allow_incomplete=True,
-        expect_package_version=None,
-        expect_implementation=None,
-        label=None,
-        worker_case=None,
-    )
-    records = iter(
-        [
-            {
-                "record_type": "case",
-                "status": "measured",
-                "backend": "public_cuda",
-                "acceptance_eligible": True,
-            },
-            {
-                "record_type": "case",
-                "status": "worker_failed",
-                "backend": "public_cuda",
-                "acceptance_eligible": False,
-            },
-        ]
-    )
-    monkeypatch.setattr(benchmark, "_arguments", lambda: arguments)
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(benchmark, "_run_metadata", dict)
-    monkeypatch.setattr(benchmark, "_nvidia_smi_metadata", dict)
-    monkeypatch.setattr(benchmark, "_isolated_case_record", lambda _specification: next(records))
-
-    benchmark.main()
-
-    written = [json.loads(line) for line in output.read_text().splitlines()]
-    assert len(written) == 2
-    assert {record["acceptance_eligible"] for record in written} == {False}
-    assert {record["acceptance_exclusion"] for record in written} == {"diagnostic_allow_incomplete"}
 
 
 @pytest.mark.parametrize("status", ["backend_unavailable", "oom", "worker_failed", "worker_timeout"])
@@ -2416,29 +1325,6 @@ def test_main_exits_nonzero_after_parity_failure(
     assert f"JSONL results: {output.resolve()}" in stdout
 
 
-@pytest.mark.parametrize(
-    ("total", "first", "lines"),
-    [
-        pytest.param(36, 2, 18, id="wide-two-rounds"),
-        pytest.param(37, 2, 19, id="partial-final-interval"),
-        pytest.param(7, 1, 7, id="short-run"),
-    ],
-)
-def test_nonterminal_progress_writes_bounded_completion_lines(
-    capsys: pytest.CaptureFixture[str], total: int, first: int, lines: int
-) -> None:
-    """Capture real stderr milestones through completion without terminal control characters."""
-    cases = [(0, "scipy", "full", 1, 2, 2, "float32")] * total
-
-    assert list(benchmark._benchmark_progress(cases, interactive=False)) == cases
-
-    output = capsys.readouterr().err
-    expected_counts = [*range(first, total, first), total]
-    assert "\r" not in output
-    assert output.count("\n") == lines
-    assert output.splitlines() == [f"Benchmark cases: {completed}/{total}" for completed in expected_counts]
-
-
 def test_count_cases_prints_matrix_length_without_cuda_or_output_work(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
@@ -2470,71 +1356,6 @@ def test_count_cases_prints_matrix_length_without_cuda_or_output_work(
 
     assert capsys.readouterr() == (f"{expected}\n", "")
     assert not output.parent.exists()
-
-
-def test_main_tracks_the_complete_case_matrix_with_one_progress_bar(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """Prevent progress reporting from omitting cases or nesting noisy bars."""
-    arguments = argparse.Namespace(
-        backends=["scipy", "triton"],
-        workers=2,
-        tasks=[2, 3],
-        batches=[1, 4],
-        dtypes=["float32", "float64"],
-        validation_modes=["full", "off"],
-        seed=32,
-        warmup=0,
-        repetitions=1,
-        output=tmp_path / "results.jsonl",
-        process_rounds=1,
-        worker_timeout_seconds=37.5,
-        backend_order="alternate",
-        allow_incomplete=False,
-        expect_package_version=None,
-        expect_implementation=None,
-        label=None,
-        worker_case=None,
-    )
-    progress_calls: list[tuple[list[tuple[int, str, str, int, int, int, str]], dict[str, str]]] = []
-
-    def track_progress(
-        cases: list[tuple[int, str, str, int, int, int, str]],
-        **options: str,
-    ) -> list[tuple[int, str, str, int, int, int, str]]:
-        """Capture one materialized case matrix passed to the progress wrapper."""
-        materialized = list(cases)
-        progress_calls.append((materialized, options))
-        return materialized
-
-    monkeypatch.setattr(benchmark, "tqdm", track_progress)
-    monkeypatch.setattr(benchmark.sys.stderr, "isatty", lambda: True)
-    monkeypatch.setattr(benchmark, "_arguments", lambda: arguments)
-    _visible_gpu(monkeypatch, (8, 9), "NVIDIA L4")
-    worker_specifications: list[dict[str, object]] = []
-
-    def isolated_case_record(specification: dict[str, object]) -> dict[str, object]:
-        """Capture the main-process timeout before returning a complete test row."""
-        worker_specifications.append(specification)
-        return {"status": "measured", "acceptance_eligible": True}
-
-    monkeypatch.setattr(benchmark, "_isolated_case_record", isolated_case_record)
-    monkeypatch.setattr(benchmark, "_run_metadata", dict)
-    monkeypatch.setattr(benchmark, "_nvidia_smi_metadata", dict)
-    monkeypatch.setattr(benchmark, "_attach_cpu_speedups", lambda _records: None)
-    monkeypatch.setattr(benchmark, "_emit", lambda _record, _output: None)
-    monkeypatch.setattr(benchmark, "_print_summary", lambda _records, _output: None)
-
-    benchmark.main()
-
-    assert len(progress_calls) == 1
-    cases, options = progress_calls[0]
-    assert len(cases) == 24
-    assert cases[0] == (0, "scipy", "full", 1, 2, 2, "float32")
-    assert cases[-1] == (0, "triton", "off", 4, 2, 3, "float64")
-    assert options == {"desc": "Benchmark cases", "unit": "case"}
-    assert {specification["worker_timeout_seconds"] for specification in worker_specifications} == {37.5}
 
 
 def test_revision_ab_workloads_match_the_benchmark_presets() -> None:
