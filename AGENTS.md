@@ -40,5 +40,7 @@ This rule is strict. The library is small: a Triton kernel, a SciPy fallback and
 - Tooling is not the product. Test only logic whose silent mistake would change a release decision, such as the gate verdict.
 - CI Python of five or more lines goes to `.github/scripts/` as plain top-level code that reads `os.environ`: no `argparse`, `main()`, long docstring or unit test.
 - Prefer one flat loop with a visible total over nested loops.
+- Benchmarks share one parametrised harness. A new case, preset, backend or call is a row of parameters, not a new script, target or code branch.
+- Move code that appears twice in benchmarks or tooling into one shared helper.
 - Do not thread a new type or parameter through many functions to support one more variant.
 - Keep docstrings short.
