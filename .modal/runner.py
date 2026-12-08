@@ -507,6 +507,8 @@ def main(
     if benchmark_preset:
         _dispatch_benchmark(benchmark_preset, benchmark_args, ab_reference)
         return
+    # A zero or negative minimum passes the device gate on any machine and reports a misleading success.
+    assert min_devices >= 1, f"min_devices must be at least 1, got {min_devices}"
     print(
         f"{_SEPARATOR}\nGPU TEST RUNNER\n{_SEPARATOR}\n"
         f"GPU request: {TEST_GPU} | Python: {PYTHON_VERSION} | minimum eligible devices: {min_devices}\n"
