@@ -5,7 +5,7 @@
 ### Changed
 
 - Write the backend name of an unmeasured GPU benchmark record as a code span in the pull request comment and the run summary, so a name such as `_foo_` is not rendered as italics.
-- Fail the same-session A/B benchmark when a pass reports a case count that differs from the count probed before it ran, instead of trusting the progress display.
+- Accept same-session A/B references from v0.3.0 on only, print a pass header in place of the running case count, and print verdict ratios and limits with four decimals.
 - Take the totals in the GPU test comment from pytest's JUnit report. The Modal runner writes them to `test-outputs/pytest-totals.txt`, the test workflow uploads that file with the log, and the comment prefers it to the totals line it would read from the log text, which a test could print. A workload that writes no file keeps the log fallback.
 - Set `xfail_strict = true`, so a test marked `xfail` that passes fails the run instead of counting as a pass in the Modal test lane.
 - Keep a directly invoked Modal benchmark function to one device: the benchmark GPU request drops any device count, so `MODAL_GPU=L4:2` can no longer reach `modal run .modal/runner.py::run_benchmark` with two devices.
@@ -17,6 +17,13 @@
 - Add `--call indices` to the same-session A/B benchmark to compare `batch_linear_assignment_indices` across revisions with full validation or `--validate off`.
 - Add `--gain-presets=none` to the same-session A/B benchmark, so a preset can be run guard-only: no preset must show a gain and each is checked against the median and slowest-shape guards.
 - Add a pre-commit hook that fails when the README Colab cell pinning `--expect-package-version` for the Triton implementation differs from `__version__`.
+
+### Removed
+
+- Remove the benchmark options `--seed`, `--backend-order`, `--workers`, `--tasks`, `--batches`, `--cold-cache` and `--count-cases`, and the `scipy_fallback` value of `--expect-implementation`.
+- Remove `make benchmark-evidence`, `benchmark-rfdetr`, `benchmark-wide` and `benchmark-readme`. Pass the preset to `make benchmark` through `BENCHMARK_ARGS` instead.
+- Remove the `nonfinite_only` and `infeasibility_flag_only` validation modes from the benchmark and the private Triton backend.
+- Drop memory, exclusion, validation-overhead and speedup fields from benchmark JSONL records, and objective values and the first mismatch from parity diagnostics.
 
 ## v0.3.0 - 2026-12-06
 
