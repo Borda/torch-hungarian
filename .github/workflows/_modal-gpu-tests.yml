@@ -85,9 +85,7 @@ jobs:
       env:
         REQUESTED_DEVICES: ${{ inputs.nb_devices }}
         REQUESTED_GPU: ${{ inputs.gpu }}
-      run: >-
-        python workflow-revision/.github/scripts/resolve_gpu_test_legs.py
-        --gpu "$REQUESTED_GPU" --devices "$REQUESTED_DEVICES" --output "$GITHUB_OUTPUT"
+      run: python workflow-revision/.github/scripts/resolve_gpu_test_legs.py
 
   gpu-tests-run:
     needs: gpu-tests-resolve

@@ -37,9 +37,11 @@ jobs:
 
     - name: Verify wheel and source distribution against the release tag
       working-directory: /tmp
-      run: >-
-        python "$GITHUB_WORKSPACE/.github/scripts/verify_distributions.py"
-        --workspace "$GITHUB_WORKSPACE" --tag "$GITHUB_REF_NAME"
+      run: |
+        for distribution in "$GITHUB_WORKSPACE"/dist/*.whl "$GITHUB_WORKSPACE"/dist/*.tar.gz; do
+          python -m pip install --no-deps --force-reinstall "$distribution"
+          python "$GITHUB_WORKSPACE/.github/scripts/verify_distributions.py" "$distribution"
+        done
 
     - name: Upload verified distributions
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2

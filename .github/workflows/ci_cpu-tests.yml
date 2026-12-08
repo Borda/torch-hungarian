@@ -140,7 +140,7 @@ jobs:
 
     # The long description PyPI renders must hold the rewritten links, not the repository-relative ones.
     - name: Check the wheel's description links
-      run: python .github/scripts/check_wheel_description_links.py --repo "$REPO" --ref "$REF"
+      run: python .github/scripts/check_wheel_description_links.py
 
     - name: Upload distributions
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
