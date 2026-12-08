@@ -15,14 +15,15 @@ const GITHUB_COMMENT_LIMIT = 65536;
 const HEADER = '============================= test session starts ==============================';
 const PASSED = `${HEADER}\n=============================== 1 passed in 0.01s ================================`;
 
-/** Write one log per device count into a fresh directory; `null` leaves a leg's log out. */
-function logs(files) {
+/** Write each leg's log and any totals into a fresh artifact directory. */
+function logs(files, totals = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gpu-test-report-'));
   for (const [devices, content] of Object.entries(files)) {
     if (content === null) continue;
     const file = path.join(dir, 'gpu-pytest-output-' + devices + 'gpu', 'pytest-output.log');
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, content);
+    if (devices in totals) fs.writeFileSync(path.join(path.dirname(file), 'pytest-totals.txt'), totals[devices]);
   }
   return dir;
 }
@@ -32,7 +33,7 @@ function build(overrides) {
 }
 
 test('buildReport gives each leg its own heading, outcome and summary', () => {
-  const dir = logs({ 1: `${HEADER}\n======= 40 passed, 2 skipped in 12.00s =======\n`, 2: `${HEADER}\n==== 2 failed in 3.00s ====\n` });
+  const dir = logs({ 1: PASSED, 2: 'log' }, { 1: '40 passed, 2 skipped in 12.00s\n', 2: '2 failed in 3.00s\n' });
   const body = build({ jobResult: 'failure', legResults: { 1: 'success', 2: 'failure' }, outputDir: dir });
   assert.match(body, /^## ❌ GPU test results/);
   assert.match(body, /\*\*Job result:\*\* ❌ `failure`/);
@@ -41,16 +42,15 @@ test('buildReport gives each leg its own heading, outcome and summary', () => {
   assert.match(body, /\[Workflow run\]\(https:\/\/run\)$/);
 });
 
-test('buildReport flags no test passed when the totals file records only skips', () => {
+test('buildReport flags missing totals even when the log contains passing counts', () => {
   const outputDir = logs({ 1: PASSED });
-  fs.writeFileSync(path.join(outputDir, 'gpu-pytest-output-1gpu', 'pytest-totals.txt'), '2 skipped in 0.25s\n');
   const body = build({ legs: [1], legResults: { 1: 'success' }, outputDir });
   assert.match(body, /^## ⚠️ GPU test results/);
-  assert.ok(body.includes('### ⚠️ 1 GPU — no test passed\n\n**Summary:** `2 skipped in 0.25s`\n'));
+  assert.match(body, /### ⚠️ 1 GPU — pytest summary missing\n/);
 });
 
 test('buildReport describes a missing artifact without attributing a failure', () => {
-  const body = build({ legResults: { 1: 'success', 2: 'success' }, outputDir: logs({ 1: `${PASSED}\n`, 2: null }) });
+  const body = build({ legResults: { 1: 'success', 2: 'success' }, outputDir: logs({ 1: PASSED, 2: null }, { 1: '1 passed in 0.01s\n' }) });
   assert.match(body, /^## ⚠️ GPU test results\n\n\*\*Job result:\*\* ✅ `success`/);
   assert.match(body, /### ⚠️ 2 GPUs — pytest log missing\n\nPytest log unavailable/);
   assert.match(body, /### ✅ 1 GPU[^]*1 passed in 0\.01s/);
@@ -112,7 +112,8 @@ test('report comments each leg on the pull request', async () => {
     { name: 'gpu-tests-label / gpu-tests-run (2 GPU)', conclusion: 'failure' },
   ];
   const { calls, ...rest } = harness({ jobs });
-  await report({ ...rest, env, outputDir: logs({ 1: `${PASSED}\n`, 2: `${HEADER}\n== 1 failed in 0.10s ==\n` }) });
+  const outputDir = logs({ 1: PASSED, 2: 'log' }, { 1: '1 passed in 0.01s\n', 2: '1 failed in 0.10s\n' });
+  await report({ ...rest, env, outputDir });
   assert.equal(calls.comments.length, 1);
   assert.equal(calls.comments[0].issue_number, 7);
   assert.match(calls.comments[0].body, /### ✅ 1 GPU/);

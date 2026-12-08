@@ -6,11 +6,11 @@
 
 - Write the backend name of an unmeasured GPU benchmark record as a code span in the pull request comment and the run summary, so a name such as `_foo_` is not rendered as italics.
 - Accept same-session A/B references from v0.3.0 on only, print a pass header in place of the running case count, and print verdict ratios and limits with four decimals.
-- Take the totals in the GPU test comment from pytest's JUnit report. The Modal runner writes them to `test-outputs/pytest-totals.txt`, the test workflow uploads that file with the log, and the comment prefers it to the totals line it would read from the log text, which a test could print. A workload that writes no file keeps the log fallback.
+- Take the totals in the GPU test comment only from pytest's JUnit report. The Modal runner writes them to `test-outputs/pytest-totals.txt` and the test workflow uploads that file with the log. A leg without the file is reported as a warning instead of reading a totals line from the log text, which a test could print.
 - Set `xfail_strict = true`, so a test marked `xfail` that passes fails the run instead of counting as a pass in the Modal test lane.
 - Keep a directly invoked Modal benchmark function to one device: the benchmark GPU request drops any device count, so `MODAL_GPU=L4:2` can no longer reach `modal run .modal/runner.py::run_benchmark` with two devices.
 - Read README link destinations in `.github/scripts/readme_absolute_urls.py` from a CommonMark parse (`markdown-it-py`, pinned in `publish-pkg.yml` and the `develop` group) instead of a hand-written model. A destination written with an HTML entity or in other forms the old script mis-read is now handled, and code, comments and prose are never read as links.
-- Bound the backtick delimiters of a diagnostic in the GPU benchmark report (runs longer than 16 are shortened), show a record with a blank status as `unknown`, and indent a multi-line diagnostic only at real line breaks, which keeps U+2028, U+2029 and U+0085 intact.
+- Write one GPU benchmark report for both the run summary and the pull request comment, with up to 20 unmeasured records per preset and the full records in the preset's artifact. Backticks in captured text are replaced, and a record with a blank status shows as `unknown`.
 
 ### Added
 
@@ -24,6 +24,7 @@
 - Remove `make benchmark-evidence`, `benchmark-rfdetr`, `benchmark-wide` and `benchmark-readme`. Pass the preset to `make benchmark` through `BENCHMARK_ARGS` instead.
 - Remove the `nonfinite_only` and `infeasibility_flag_only` validation modes from the benchmark and the private Triton backend.
 - Drop memory, exclusion, validation-overhead and speedup fields from benchmark JSONL records, and objective values and the first mismatch from parity diagnostics.
+- Remove the count of commits the pull request head is ahead of the tested commit from the GPU reports, which still link the tested commit.
 
 ## v0.3.0 - 2026-12-06
 
