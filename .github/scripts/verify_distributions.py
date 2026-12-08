@@ -13,10 +13,10 @@ Used by: The release build job of the publish workflow and its unit tests.
 """
 
 import argparse
-import importlib.metadata as metadata
 import importlib.util
 import subprocess
 import sys
+from importlib import metadata
 from pathlib import Path
 
 

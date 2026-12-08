@@ -18,7 +18,7 @@ from email import message_from_string
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from readme_absolute_urls import absolutize  # noqa: E402  # the sibling script is importable only after the insert
+from readme_absolute_urls import absolutize  # the sibling script is importable only after the insert
 
 
 def main(argv: list[str] | None = None) -> int:
