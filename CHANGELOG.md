@@ -10,7 +10,7 @@
 - Set `xfail_strict = true`, so a test marked `xfail` that passes fails the run instead of counting as a pass in the Modal test lane.
 - Use one device without fallbacks for all Modal benchmarks. A `MODAL_GPU` count suffix is ignored for benchmarks.
 - Offer a fixed list of GPU choices on test dispatch. The default runs the full suite on one GPU and the `multi_device` tests on two.
-- Read README link destinations in `.github/scripts/readme_absolute_urls.py` from a CommonMark parse (`markdown-it-py`, pinned in `publish-pkg.yml` and the `develop` group) instead of a hand-written model. A destination written with an HTML entity or in other forms the old script mis-read is now handled, and code, comments and prose are never read as links.
+- Rewrite relative README `src`/`href` values and inline links at build time with a short regular expression instead of a Markdown parser.
 - Write one GPU benchmark report for both the run summary and the pull request comment, with up to 20 unmeasured records per preset and the full records in the preset's artifact. Backticks in captured text are replaced, and a record with a blank status shows as `unknown`.
 
 ### Added
