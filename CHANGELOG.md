@@ -4,6 +4,7 @@
 
 ### Changed
 
+- Cache the Triton eligibility check per CUDA device, so a call no longer repeats the platform, version and capability checks. The median warm time at RF-DETR shapes fell to 0.91 on L4, 0.90 on A100 and 0.87 on H100 of the v0.3.0 time.
 - Run the Triton row pre-pass as a runtime loop at every size, so the first-call compile time no longer grows with the smaller side of the cost matrix. At 60 rows the first call fell from 8.3 s to 2.7 s on L4, 6.5 s to 2.1 s on A100 and 4.0 s to 1.2 s on H100.
 - Write the backend name of an unmeasured GPU benchmark record as a code span in the pull request comment and the run summary, so a name such as `_foo_` is not rendered as italics.
 - Accept same-session A/B references from v0.3.0 on only, print a pass header in place of the running case count, and print verdict ratios and limits with four decimals.
