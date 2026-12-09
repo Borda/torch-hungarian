@@ -261,32 +261,32 @@ The empty-cache column comes from GitHub Actions runs [`46090227529`](https://gi
 
 <!-- Version tables: when a release is cut, rename the `develop` column to that version and add a new `develop` column for the next one. All columns of a table must come from one session per GPU; never paste numbers from another session beside them. To time an older release, commit its `src/` on top of the current benchmark harness on a throwaway branch and pass that commit as the `ab` reference, with the newer versions as the candidate and in `--extra-candidates`. -->
 
-Both tables time the public `batch_linear_assignment` call with full validation on `float32` costs. Each cell lists `L4 / A100 / H100`, and lower is faster. All four columns come from one session per GPU that ran v0.3.0, develop, v0.2.0 and v0.1.0, then v0.3.0 again on the same host, over five fresh-process rounds.
+Both tables time the public `batch_linear_assignment` call with full validation on `float32` costs. Each cell lists `L4 / A100 / H100`, and lower is faster. All four columns come from one session per GPU that ran v0.3.0, v0.4.0, v0.2.0 and v0.1.0, then v0.3.0 again on the same host, over five fresh-process rounds.
 
 #### Wide shapes
 
-| `batch x workers x tasks`        | v0.1.0 [ms]           | v0.2.0 [ms]           | v0.3.0 [ms]           | develop [ms]          |
+| `batch x workers x tasks`        | v0.1.0 [ms]           | v0.2.0 [ms]           | v0.3.0 [ms]           | v0.4.0 [ms]           |
 | -------------------------------- | --------------------- | --------------------- | --------------------- | --------------------- |
-| `208 x 300 x 300`                | 8.56 / 13.70 / 7.38   | 7.26 / 11.16 / 5.80   | 5.96 / 8.57 / 4.76    | 5.92 / 8.56 / 4.79    |
-| `208 x 300 x 600`                | 4.95 / 6.02 / 3.18    | 2.95 / 2.98 / 1.95    | 2.76 / 2.69 / 1.77    | 2.78 / 2.68 / 1.79    |
-| `208 x 512 x 512`                | 22.05 / 33.93 / 18.66 | 16.35 / 23.55 / 12.56 | 13.97 / 17.82 / 10.40 | 14.01 / 17.79 / 10.42 |
-| `832 x 300 x 60`                 | 2.11 / 1.17 / 0.92    | 1.67 / 1.10 / 0.86    | 1.71 / 1.08 / 0.87    | 1.64 / 1.02 / 0.88    |
-| median ratio to previous version | —                     | 0.77 / 0.75 / 0.73    | 0.89 / 0.84 / 0.87    | 1.00 / 1.00 / 1.01    |
+| `208 x 300 x 300`                | 8.47 / 13.69 / 7.20   | 7.04 / 11.15 / 5.70   | 5.73 / 8.63 / 4.65    | 5.66 / 8.56 / 4.66    |
+| `208 x 300 x 600`                | 4.88 / 6.07 / 3.06    | 2.76 / 3.06 / 1.83    | 2.53 / 2.77 / 1.65    | 2.47 / 2.72 / 1.64    |
+| `208 x 512 x 512`                | 21.98 / 34.46 / 18.46 | 16.08 / 24.03 / 12.44 | 13.67 / 18.13 / 10.31 | 13.62 / 18.10 / 10.26 |
+| `832 x 300 x 60`                 | 2.00 / 1.18 / 0.75    | 1.55 / 1.14 / 0.71    | 1.55 / 1.15 / 0.72    | 1.43 / 1.07 / 0.68    |
+| median ratio to previous version | —                     | 0.75 / 0.76 / 0.73    | 0.88 / 0.84 / 0.86    | 0.98 / 0.99 / 0.99    |
 
 #### RF-DETR shapes
 
 RF-DETR matches `300` queries against a small number of targets. Each row is the mean time over the six shapes with those target counts, over batches of `52`, `208` and `624`.
 
-| targets per image                | v0.1.0 [ms]        | v0.2.0 [ms]        | v0.3.0 [ms]        | develop [ms]       |
+| targets per image                | v0.1.0 [ms]        | v0.2.0 [ms]        | v0.3.0 [ms]        | v0.4.0 [ms]        |
 | -------------------------------- | ------------------ | ------------------ | ------------------ | ------------------ |
-| `1`, `2`                         | 0.52 / 0.35 / 0.35 | 0.43 / 0.27 / 0.27 | 0.43 / 0.28 / 0.27 | 0.42 / 0.27 / 0.27 |
-| `5`, `10`                        | 0.61 / 0.38 / 0.36 | 0.50 / 0.32 / 0.30 | 0.56 / 0.32 / 0.30 | 0.56 / 0.32 / 0.30 |
-| `20`, `30`                       | 0.76 / 0.49 / 0.45 | 0.71 / 0.45 / 0.39 | 0.71 / 0.46 / 0.39 | 0.69 / 0.45 / 0.39 |
-| median ratio to previous version | —                  | 0.84 / 0.84 / 0.83 | 1.01 / 1.01 / 1.00 | 0.99 / 0.99 / 0.99 |
+| `1`, `2`                         | 0.32 / 0.42 / 0.20 | 0.26 / 0.32 / 0.17 | 0.26 / 0.34 / 0.17 | 0.23 / 0.30 / 0.15 |
+| `5`, `10`                        | 0.35 / 0.51 / 0.24 | 0.30 / 0.43 / 0.21 | 0.31 / 0.48 / 0.21 | 0.27 / 0.41 / 0.19 |
+| `20`, `30`                       | 0.45 / 0.70 / 0.33 | 0.42 / 0.60 / 0.30 | 0.42 / 0.67 / 0.30 | 0.37 / 0.61 / 0.28 |
+| median ratio to previous version | —                  | 0.85 / 0.83 / 0.87 | 1.00 / 1.08 / 1.01 | 0.91 / 0.91 / 0.89 |
 
 Do not read the RF-DETR gap between v0.2.0 and v0.3.0 from this table: each session ran v0.3.0 before v0.2.0 and did not repeat v0.2.0. Separate runs timed the v0.3.0 solver against v0.2.0 and closed with a v0.2.0 repeat. Their median ratios were `0.997` on the A100 ([run `47196432837`](https://github.com/Borda/torch-hungarian/actions/runs/47196432837)), `1.001` on the H100 ([run `47397531367`](https://github.com/Borda/torch-hungarian/actions/runs/47397531367)) and `1.009` on the L4 over fifteen rounds ([run `47312849960`](https://github.com/Borda/torch-hungarian/actions/runs/47312849960)), with worst shapes of `1.019`, `1.024` and `1.055`. Against the closing v0.2.0 repeat the same medians are `1.007`, `1.000` and `1.015`, so a cost of about `1%` on the A100 and the L4 is not ruled out. A shorter nine-round L4 run read a median of `1.034` and a worst shape of `1.077` ([run `47218754014`](https://github.com/Borda/torch-hungarian/actions/runs/47218754014)). The H100 and fifteen-round L4 runs timed only the RF-DETR shapes, so their logs score those shapes against the speed-gain threshold and report `FAIL`; read their ratios as a check for a slowdown.
 
-Every assignment matched SciPy exactly. The last row of each table is the median, over the table's shapes, of each version's time divided by the time of the version in the column before it. The develop column is the `develop` branch at commit `c319aa5`. Against v0.3.0 its median ratio is `0.998`, `0.998` and `1.007` on the wide shapes and `0.988`, `0.990` and `0.992` on the RF-DETR shapes (L4, A100, H100), while the v0.3.0 repeat that closes each session reads `0.997`, `0.998` and `1.005` on the wide shapes and `0.983`, `1.000` and `0.996` on the RF-DETR shapes. These across-shape medians are close to v0.3.0, but they do not establish per-shape equivalence. On the L4, `208 x 300 x 10` reads `1.546` for develop against v0.3.0 versus `1.019` for the closing repeat, so the L4 log marks the RF-DETR comparison `FAIL` against its `1.10` worst-shape limit; the A100 and H100 pass it. L4 rounds alternate between two speeds: three of the five develop rounds on that shape fell in the slow one, and the v0.3.0 repeat reads up to `1.20` of its first pass on another RF-DETR shape. A separate nine-round L4 run of the same solver source read `1.018` for that shape and `1.021` for its worst shape ([run `48118378734`](https://github.com/Borda/torch-hungarian/actions/runs/48118378734)), which points to noise rather than a regression. A few RF-DETR shapes read slower than v0.1.0: `208 x 300 x 30` on the L4 (`1.12` for v0.2.0, `1.10` for v0.3.0), `624 x 300 x 5` and `624 x 300 x 10` on the L4 (`1.06` each for v0.3.0), `208 x 300 x 10` and `208 x 300 x 20` on the L4 for develop (`1.24` and `1.11`), and `624 x 300 x 30` on the A100 for develop (`1.03`). The table runs are GitHub Actions runs [L4 `48204532259`](https://github.com/Borda/torch-hungarian/actions/runs/48204532259), [A100 `48204537913`](https://github.com/Borda/torch-hungarian/actions/runs/48204537913) and [H100 `48204543250`](https://github.com/Borda/torch-hungarian/actions/runs/48204543250). Each session also timed an experimental launch variant between develop and v0.2.0, which is not a column. Every column ran its own `src/` under the current benchmark harness: v0.3.0 and v0.2.0 from their release tags, v0.1.0 from commit `881e5c3`, whose `src/` is identical to the v0.1.0 release tag, and develop from commit `c319aa5`.
+Every assignment matched SciPy exactly. The last row of each table is the median, over the table's shapes, of each version's time divided by the time of the version in the column before it. Against v0.3.0 the v0.4.0 median ratio is `0.909`, `0.907` and `0.893` on the RF-DETR shapes and `0.983`, `0.987` and `0.993` on the wide shapes (L4, A100, H100), while the v0.3.0 repeat that closes each session reads `0.998`, `0.967` and `0.993` on the RF-DETR shapes and `1.016`, `0.995` and `0.987` on the wide shapes. So the gain of v0.4.0 in warm time is at the small RF-DETR shapes, where the time spent on the host before the launch is a larger share of a call. The release gate asks for a ratio of `0.90` or lower there: the H100 passes it, and the L4 and A100 miss it by less than `0.01`. Single shapes move more than the medians: the closing repeat reads from `0.75` to `1.04` of its first pass. Every v0.4.0 shape reads faster than v0.1.0, with a worst ratio of `0.95`. The table runs are GitHub Actions runs [L4 `48380175009`](https://github.com/Borda/torch-hungarian/actions/runs/48380175009), [A100 `48380185064`](https://github.com/Borda/torch-hungarian/actions/runs/48380185064) and [H100 `48380194886`](https://github.com/Borda/torch-hungarian/actions/runs/48380194886). The v0.4.0 column was measured before the version bump, at commit `6507f81`, whose solver code is the one released as v0.4.0. Every earlier column ran its own `src/` under the current benchmark harness: v0.3.0 and v0.2.0 from their release tags, and v0.1.0 from commit `881e5c3`, whose `src/` is identical to the v0.1.0 release tag.
 
 ### Hardware coverage
 
@@ -361,7 +361,7 @@ Run both cells on each fresh Colab GPU runtime and retain the two JSONL artifact
 
 ```python
 !make validate
-!make benchmark BENCHMARK_ARGS="--label current-triton --expect-package-version 0.3.0 --expect-implementation triton --process-rounds 5 --repetitions 30"
+!make benchmark BENCHMARK_ARGS="--label current-triton --expect-package-version 0.4.0 --expect-implementation triton --process-rounds 5 --repetitions 30"
 ```
 
 Pair only matching device, shape, dtype, seed, validation mode, and timing statistic when computing `SciPy / Triton` or `legacy / Triton`.

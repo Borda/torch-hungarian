@@ -1,38 +1,44 @@
 # Changelog
 
-## Unreleased
+## v0.4.0 - 2026-12-10
 
 ### Changed
 
-- Cache the Triton eligibility check per CUDA device, so a call no longer repeats the platform, version and capability checks. The median warm time at RF-DETR shapes fell to 0.91 on L4, 0.90 on A100 and 0.87 on H100 of the v0.3.0 time.
-- Run the Triton row pre-pass as a runtime loop at every size, so the first-call compile time no longer grows with the smaller side of the cost matrix. At 60 rows the first call fell from 8.3 s to 2.7 s on L4, 6.5 s to 2.1 s on A100 and 4.0 s to 1.2 s on H100.
-- Write the backend name of an unmeasured GPU benchmark record as a code span in the pull request comment and the run summary, so a name such as `_foo_` is not rendered as italics.
-- Accept same-session A/B references from v0.3.0 on only, print a pass header in place of the running case count, and print verdict ratios and limits with four decimals.
-- Take the totals in the GPU test comment only from pytest's JUnit report. The Modal runner writes them to `test-outputs/pytest-totals.txt` and the test workflow uploads that file with the log. A leg without the file is reported as a warning instead of reading a totals line from the log text, which a test could print.
-- Set `xfail_strict = true`, so a test marked `xfail` that passes fails the run instead of counting as a pass in the Modal test lane.
-- Use one device without fallbacks for all Modal benchmarks. A `MODAL_GPU` count suffix is ignored for benchmarks.
-- Offer a fixed list of GPU choices on test dispatch. The default runs the full suite on one GPU and the `multi_device` tests on two.
-- Rewrite relative README `src`/`href` values and inline links at build time with a short regular expression instead of a Markdown parser.
-- Write one GPU benchmark report for both the run summary and the pull request comment, with up to 20 unmeasured records per preset and the full records in the preset's artifact. Backticks in captured text are replaced, and a record with a blank status shows as `unknown`.
+- Make GPU calls faster:
+  - Cache the Triton eligibility check per CUDA device, so a call no longer repeats the platform, version and capability checks. The median warm time at RF-DETR shapes is 0.91 on L4, 0.91 on A100 and 0.89 on H100 of the v0.3.0 time. Timing on the A100 drifted during the session, and against its closing v0.3.0 repeat the A100 ratio is 0.93. ([#29](https://github.com/Borda/torch-hungarian/pull/29))
+  - Run the Triton row pre-pass as a runtime loop at every size, so the first-call compile time no longer grows with the smaller side of the cost matrix. At 60 rows the first call fell from 8.3 s to 2.7 s on L4, 6.5 s to 2.1 s on A100 and 4.0 s to 1.2 s on H100. Costs whose smaller side is above 64 already used the loop and compile as before. ([#27](https://github.com/Borda/torch-hungarian/pull/27))
+- Simplify the hosted GPU runs and their reports:
+  - Write one GPU benchmark report for both the run summary and the pull request comment, with up to 20 unmeasured records per preset and the full records in the preset's artifact. Backticks in captured text are replaced, and a record with a blank status shows as `unknown`.
+  - Write the backend name of an unmeasured GPU benchmark record as a code span in the pull request comment and the run summary, so a name such as `_foo_` is not rendered as italics.
+  - Take the totals in the GPU test comment only from pytest's JUnit report. The Modal runner writes them to `test-outputs/pytest-totals.txt` and the test workflow uploads that file with the log. A leg without the file is reported as a warning instead of reading a totals line from the log text, which a test could print.
+  - Offer a fixed list of GPU choices on test dispatch. The default runs the full suite on one GPU and the `multi_device` tests on two.
+  - Use one device without fallbacks for all Modal benchmarks. A `MODAL_GPU` count suffix is ignored for benchmarks.
+  - Set `xfail_strict = true`, so a test marked `xfail` that passes fails the run instead of counting as a pass in the Modal test lane.
+- Simplify other repository tooling:
+  - Accept same-session A/B references from v0.3.0 on only, print a pass header in place of the running case count, and print verdict ratios and limits with four decimals.
+  - Rewrite relative README `src`/`href` values and inline links at build time with a short regular expression instead of a partial Markdown model. Reference-style links are no longer rewritten, and link-like text in code blocks is no longer skipped.
 
 ### Added
 
-- Add `--call indices` to the same-session A/B benchmark to compare `batch_linear_assignment_indices` across revisions with full validation or `--validate off`.
-- Add `--gain-presets=none` to the same-session A/B benchmark, so a preset can be run guard-only: no preset must show a gain and each is checked against the median and slowest-shape guards.
+- Extend the same-session A/B benchmark:
+  - Add `--call indices` to the same-session A/B benchmark to compare `batch_linear_assignment_indices` across revisions with full validation or `--validate off`.
+  - Add `--gain-presets=none` to the same-session A/B benchmark, so a preset can be run guard-only: no preset must show a gain and each is checked against the median and slowest-shape guards.
 - Add a pre-commit hook that fails when the README Colab cell pinning `--expect-package-version` for the Triton implementation differs from `__version__`.
 
 ### Removed
 
-- Remove the benchmark options `--seed`, `--backend-order`, `--workers`, `--tasks`, `--batches`, `--cold-cache` and `--count-cases`, and the `scipy_fallback` value of `--expect-implementation`.
-- Remove `make benchmark-evidence`, `benchmark-rfdetr`, `benchmark-wide` and `benchmark-readme`. Pass the preset to `make benchmark` through `BENCHMARK_ARGS` instead.
-- Remove the `nonfinite_only` and `infeasibility_flag_only` validation modes from the benchmark and the private Triton backend.
-- Drop memory, exclusion, validation-overhead and speedup fields from benchmark JSONL records, and objective values and the first mismatch from parity diagnostics.
-- Remove the count of commits the pull request head is ahead of the tested commit from the GPU reports, which still link the tested commit.
-- Remove hosted GPU compatibility checks and shims for old revisions. GPU lanes use the selected revision's `.modal/runner.py`.
-- Remove resolver-failure pull request comments. The failure stays visible in Actions, and the label workflow still attempts cleanup.
-- Remove the reusable GPU test workflow's Python version, test path and pytest argument inputs.
-- Remove `MODAL_GPU_FALLBACKS` and comma-separated `MODAL_GPU` requests. L4 tests keep the built-in A10 and L40S fallbacks.
-- Drop the unused `tqdm` test dependency and the private `ValidationMode` alias, which repeated `ValidateMode`.
+- Remove benchmark features:
+  - Remove the benchmark options `--seed`, `--backend-order`, `--workers`, `--tasks`, `--batches`, `--cold-cache` and `--count-cases`, and the `scipy_fallback` value of `--expect-implementation`.
+  - Remove `make benchmark-evidence`, `benchmark-rfdetr`, `benchmark-wide` and `benchmark-readme`. Pass the preset to `make benchmark` through `BENCHMARK_ARGS` instead.
+  - Remove the `nonfinite_only` and `infeasibility_flag_only` validation modes from the benchmark and the private Triton backend.
+  - Drop memory, exclusion, validation-overhead and speedup fields from benchmark JSONL records, and objective values and the first mismatch from parity diagnostics.
+- Remove hosted GPU CI features:
+  - Remove the count of commits the pull request head is ahead of the tested commit from the GPU reports, which still link the tested commit.
+  - Remove hosted GPU compatibility checks and shims for old revisions. GPU lanes use the selected revision's `.modal/runner.py`.
+  - Remove resolver-failure pull request comments. The failure stays visible in Actions, and the label workflow still attempts cleanup.
+  - Remove the reusable GPU test workflow's Python version, test path and pytest argument inputs.
+  - Remove `MODAL_GPU_FALLBACKS` and comma-separated `MODAL_GPU` requests. L4 tests keep the built-in A10 and L40S fallbacks.
+- Drop the unused `tqdm` test dependency and the private `ValidationMode` alias, which repeated `ValidateMode`. The v0.3.0 benchmark script imports `tqdm`, so a same-session A/B against v0.3.0 needs its `src/` committed on the current benchmark harness.
 - Remove `make validate-cpu` (use `make test`) and the CPU benchmark artifact upload. `make validate-gpu-multi` selects its tests by the `multi_device` marker.
 
 ## v0.3.0 - 2026-12-06
