@@ -452,7 +452,7 @@ def test_batch_linear_assignment_compiled_is_exact_over_many_seeds_on_one_warp(
         pytest.param((3, 4, 5), (2, 3, 4), id="last-entry-of-last-item"),
         pytest.param((5, 300, 30), (4, 299, 29), id="matcher-shape-last-entry"),
         pytest.param((5, 40, 300), (3, 39, 150), id="wide-middle-column"),
-        pytest.param((4, 70, 90), (1, 69, 0), id="rows-above-the-unroll-limit"),
+        pytest.param((4, 70, 90), (1, 69, 0), id="rows-above-64"),
         pytest.param((5, 128, 257), (4, 127, 95), id="production-four-warp"),
     ],
 )
@@ -580,8 +580,8 @@ def _long_augmenting_path_cost(num_rows: int = 128) -> torch.Tensor:
 @pytest.mark.parametrize(
     ("num_rows", "num_columns", "warps"),
     [
-        pytest.param(32, 65, 1, id="one-warp-unrolled-prepass"),
-        pytest.param(128, 255, 1, id="one-warp-looped-prepass"),
+        pytest.param(32, 65, 1, id="one-warp-32-rows"),
+        pytest.param(128, 255, 1, id="one-warp-128-rows"),
         pytest.param(128, 257, 4, id="four-warps"),
     ],
 )
