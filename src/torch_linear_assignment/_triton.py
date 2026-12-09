@@ -7,13 +7,11 @@ batch size is not. The kernel flags NaN, negative infinity and infeasible proble
 reads that flag once after the launch and raises, ``"off"`` skips the read.
 """
 
-from typing import Literal
-
 import torch
 import triton
 import triton.language as tl
 
-ValidationMode = Literal["full", "off"]
+from .assignment import ValidateMode
 
 
 @triton.jit
@@ -320,7 +318,7 @@ def _warp_count(rows: int, block_n: int) -> int:
 
 def _solve(
     cost: torch.Tensor,
-    validation: ValidationMode,
+    validation: ValidateMode,
     num_warps: int | None = None,
     pairs: tuple[torch.Tensor, torch.Tensor] | None = None,
     tall: bool = False,
@@ -379,7 +377,7 @@ def _solve(
 
 
 def _solve_oriented(
-    cost: torch.Tensor, validation: ValidationMode, pairs: tuple[torch.Tensor, torch.Tensor] | None = None
+    cost: torch.Tensor, validation: ValidateMode, pairs: tuple[torch.Tensor, torch.Tensor] | None = None
 ) -> tuple[torch.Tensor, torch.Tensor, bool]:
     """Solve with the smaller side as rows; return its row and column maps and whether the cost was tall.
 
@@ -400,7 +398,7 @@ def _solve_oriented(
 def batch_linear_assignment(
     cost: torch.Tensor,
     *,
-    validation: ValidationMode = "full",
+    validation: ValidateMode = "full",
 ) -> torch.Tensor:
     """Solve a checked real CUDA cost and return the ``(B, W)`` long assignment, ``-1`` for an unmatched worker."""
     batch_size, workers, tasks = cost.shape
@@ -415,7 +413,7 @@ def batch_linear_assignment(
 def batch_linear_assignment_indices(
     cost: torch.Tensor,
     *,
-    validation: ValidationMode = "full",
+    validation: ValidateMode = "full",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Solve a checked real CUDA cost and return row-sorted ``(rows, cols)`` of static shape ``(B, min(W, T))``."""
     batch_size, workers, tasks = cost.shape
