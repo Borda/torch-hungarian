@@ -33,7 +33,6 @@ dependencies = [
 test = [
     "pandas",
     "pytest",
-    "tqdm",
 ]
 # Reproducible hosted CPU validation snapshot. Runtime support bounds stay in
 # the dependencies list above. The CPU torch wheel drops the Triton dependency
@@ -46,7 +45,6 @@ develop = [
     "numpy==2.2.6",
     "pandas==2.3.3",
     "pytest==9.1.1",
-    "tqdm==4.67.1",
 ]
 # RF-DETR integration tests (tests/integrations/test_rfdetr*.py). The base rfdetr install is
 # enough; its `train` extra pins an older torch-hungarian that would replace the

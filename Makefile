@@ -27,7 +27,7 @@ install:
 	$(PYTHON) -m pip install -e . --no-build-isolation
 
 install-legacy:
-	$(PYTHON) -m pip install pandas tqdm
+	$(PYTHON) -m pip install pandas
 	$(PYTHON) -m pip uninstall -y torch-hungarian
 	$(PYTHON) -m pip install --no-build-isolation --no-deps --force-reinstall "torch-linear-assignment==0.0.6"
 	@set -e; \
@@ -39,7 +39,7 @@ install-legacy:
 # The same tooling is declared as the pyproject "test" dependency group; pip
 # below 25.1 cannot install a group, so this target names the packages instead.
 install-dev: install
-	$(PYTHON) -m pip install pandas pytest tqdm
+	$(PYTHON) -m pip install pandas pytest
 
 # rfdetr goes in first and the checkout last with --no-deps, so nothing rfdetr
 # pulls in can replace the code under test. The check runs outside the checkout
