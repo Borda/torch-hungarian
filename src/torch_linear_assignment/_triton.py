@@ -201,24 +201,24 @@ def _linear_assignment_kernel(
             step_valid = searching & has_candidate
             tied = candidate_mask & (candidate_cost == lowest)
             matched_rows = tl.load(row4col + lane, mask=candidate_mask, other=0)
-            last_unmatched_position = tl.max(
-                tl.where(tied & (matched_rows == -1), scan_positions, -1),
-                axis=0,
+            # The priority ranges are [1, N] for matched and [N+1, 2N] for unmatched.
+            # Pack the lane below the priority and reserve key zero for an empty tie set.
+            key_positions = scan_positions
+            if (2 * NUM_COLUMNS + 1) * BLOCK_N > 2**31:
+                key_positions = key_positions.to(tl.int64)
+            priority = tl.where(
+                matched_rows == -1,
+                NUM_COLUMNS + 1 + key_positions,
+                NUM_COLUMNS - key_positions,
             )
-            first_tied_position = tl.min(
-                tl.where(tied, scan_positions, NUM_COLUMNS),
-                axis=0,
-            )
+            selected_key = tl.max(tl.where(tied, priority * BLOCK_N + lane, 0), axis=0)
+            selected_priority = selected_key // BLOCK_N
             selected_position = tl.where(
-                last_unmatched_position >= 0,
-                last_unmatched_position,
-                first_tied_position,
-            )
-            selected_column = tl.max(
-                tl.where(candidate_mask & (scan_positions == selected_position), lane, -1),
-                axis=0,
-            )
-            selected_column = tl.where(step_valid, selected_column, 0)
+                selected_priority > NUM_COLUMNS,
+                selected_priority - NUM_COLUMNS - 1,
+                NUM_COLUMNS - selected_priority,
+            ).to(tl.int32)
+            selected_column = tl.where(step_valid, selected_key % BLOCK_N, 0).to(tl.int32)
             selected_row = tl.load(row4col + selected_column)
 
             # A matched row enters the search tree through ``selected_column``.
@@ -238,12 +238,9 @@ def _linear_assignment_kernel(
             )
             scanned_columns = scanned_columns | (column_mask & (lane == selected_column) & step_valid)
             last_index = num_remaining - 1
-            last_column = tl.max(
-                tl.where(active_columns & (scan_positions == last_index), lane, -1),
-                axis=0,
-            )
+            # The active lane at the last scan position can perform the swap directly.
             scan_positions = tl.where(
-                active_columns & (lane == last_column) & step_valid,
+                active_columns & (scan_positions == last_index) & step_valid,
                 selected_position,
                 scan_positions,
             )
