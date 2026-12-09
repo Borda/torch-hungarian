@@ -17,9 +17,9 @@ ValidationMode = Literal["full", "off"]
 
 
 @triton.jit
-def _prepass_row(cost, rowmin, row, lane, column_mask, NUM_COLUMNS: tl.constexpr):
+def _prepass_row(cost, rowmin, row, lane, column_mask, ROW_STRIDE: tl.constexpr, LANE_STRIDE: tl.constexpr):
     """Store one row's finite minimum and return whether subtracting it keeps every cost exact."""
-    row_costs = tl.load(cost + row * NUM_COLUMNS + lane, mask=column_mask, other=float("inf"))
+    row_costs = tl.load(cost + row * ROW_STRIDE + lane * LANE_STRIDE, mask=column_mask, other=float("inf"))
     row_minimum = tl.min(row_costs, axis=0)
     # Padding and forbidden edges must not participate in the finite maximum.
     row_maximum = tl.max(tl.where(row_costs < float("inf"), row_costs, -float("inf")), axis=0)
@@ -48,6 +48,8 @@ def _linear_assignment_kernel(
     NUM_ROWS: tl.constexpr,
     NUM_COLUMNS: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    ROW_STRIDE: tl.constexpr,
+    LANE_STRIDE: tl.constexpr,
     IS_FP64: tl.constexpr,
     WRITE_PAIRS: tl.constexpr,
     TALL: tl.constexpr,
@@ -93,7 +95,7 @@ def _linear_assignment_kernel(
     invalid = False
     # A runtime loop, so the generated code does not grow with the row count.
     for reduce_row in tl.range(0, NUM_ROWS, num_stages=1):
-        row_ok, row_invalid = _prepass_row(cost, rowmin, reduce_row, lane, column_mask, NUM_COLUMNS)
+        row_ok, row_invalid = _prepass_row(cost, rowmin, reduce_row, lane, column_mask, ROW_STRIDE, LANE_STRIDE)
         can_reduce = can_reduce & row_ok
         invalid = invalid | row_invalid
     # Bit 1 of the shared flag marks a NaN or negative-infinite entry; the host reads it with bit 0.
@@ -135,7 +137,7 @@ def _linear_assignment_kernel(
                 # Apply the verified shift before adding the path and potential terms.
                 + (
                     tl.load(
-                        cost + search_row * NUM_COLUMNS + lane,
+                        cost + search_row * ROW_STRIDE + lane * LANE_STRIDE,
                         mask=candidate_mask,
                         other=float("inf"),
                     )
@@ -362,6 +364,8 @@ def _solve(
         NUM_ROWS=rows,
         NUM_COLUMNS=columns,
         BLOCK_N=block_n,
+        ROW_STRIDE=cost.stride(1),
+        LANE_STRIDE=cost.stride(2),
         IS_FP64=cost.dtype == torch.float64,
         WRITE_PAIRS=pairs is not None,
         # Only the pair output reads `TALL`; passing it otherwise would compile a second binary for tall costs.
@@ -388,12 +392,14 @@ def _solve_oriented(
     """
     _, workers, tasks = cost.shape
     cost = cost if cost.dtype == torch.float64 else cost.to(torch.float32)
+    cost = cost.contiguous()
     with torch.amp.autocast("cuda", enabled=False):
         if tasks < workers:
             # Rows are tasks here: `col4row` names each task's worker and `row4col` each worker's task.
-            col4row, row4col = _solve(cost.transpose(1, 2).contiguous(), validation, pairs=pairs, tall=True)
+            # The kernel reads the transposed view through its strides, so no copy is made.
+            col4row, row4col = _solve(cost.transpose(1, 2), validation, pairs=pairs, tall=True)
             return col4row, row4col, True
-        col4row, row4col = _solve(cost.contiguous(), validation, pairs=pairs)
+        col4row, row4col = _solve(cost, validation, pairs=pairs)
         return col4row, row4col, False
 
 
