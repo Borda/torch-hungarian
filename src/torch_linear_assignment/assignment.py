@@ -1,5 +1,6 @@
 """Public linear-assignment API with optional CUDA acceleration."""
 
+import functools
 import importlib
 import re
 import sys
@@ -57,8 +58,9 @@ def _load_triton_backend() -> ModuleType | None:
         raise
 
 
-def _cuda_uses_triton(cost: torch.Tensor) -> bool:
-    """Return whether this CUDA cost tensor can use the supported Triton path."""
+@functools.cache
+def _device_uses_triton(device: torch.device) -> bool:
+    """Return whether this CUDA device can use the supported Triton path, once per device."""
     if (
         sys.platform != "linux"
         or not _torch_supports_triton()
@@ -66,7 +68,12 @@ def _cuda_uses_triton(cost: torch.Tensor) -> bool:
         or torch.version.cuda is None
     ):
         return False
-    return torch.cuda.get_device_capability(cost.device) >= (8, 0) and _load_triton_backend() is not None
+    return torch.cuda.get_device_capability(device) >= (8, 0) and _load_triton_backend() is not None
+
+
+def _cuda_uses_triton(cost: torch.Tensor) -> bool:
+    """Return whether this CUDA cost tensor can use the supported Triton path."""
+    return _device_uses_triton(cost.device)
 
 
 def _warn_cuda_fallback() -> None:
