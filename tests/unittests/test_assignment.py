@@ -13,7 +13,12 @@ import torch
 import torch_linear_assignment.assignment as assignment_module
 from tests import DETERMINISTIC_COSTS, scipy_assignment, scipy_indices
 from tests._triton_eligibility import compiled_device_params, record_solves
-from torch_linear_assignment import assignment_to_indices, batch_linear_assignment, batch_linear_assignment_indices
+from torch_linear_assignment import (
+    assignment_to_indices,
+    batch_linear_assignment,
+    batch_linear_assignment_indices,
+    uses_triton,
+)
 
 
 def _tensors(result: torch.Tensor | tuple[torch.Tensor, torch.Tensor]) -> tuple[torch.Tensor, ...]:
@@ -485,6 +490,25 @@ def test_cuda_cost_dispatch_routes_small_batches_to_the_host_without_a_warning(
 
     assert decision is uses_triton
     assert bool(caught) is warns
+
+
+@pytest.mark.parametrize(
+    ("shape", "device", "eligible", "expected"),
+    [
+        pytest.param((8, 300, 30), "cuda:0", True, True, id="large-batch"),
+        pytest.param((1, 300, 30), "cuda:0", True, False, id="single-problem-goes-to-host"),
+        pytest.param((8, 300, 30), "cuda:0", False, False, id="ineligible-gpu"),
+        pytest.param((8, 300, 30), "cpu", True, False, id="cpu-device"),
+    ],
+)
+def test_uses_triton_reports_the_route_without_warning(monkeypatch, shape, device, eligible, expected):
+    """Tell a caller where a cost would be solved, without spending the once-only fallback warning."""
+    monkeypatch.setattr(assignment_module, "_CUDA_FALLBACK_WARNING_EMITTED", False)
+    monkeypatch.setattr(assignment_module, "_device_uses_triton", lambda _: eligible)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert uses_triton(shape, torch.device(device)) is expected
 
 
 @pytest.mark.parametrize("public_call", [batch_linear_assignment, batch_linear_assignment_indices])

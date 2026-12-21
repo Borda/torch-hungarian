@@ -4,7 +4,7 @@ Instructions for coding agents working in this repository. On code and test desi
 
 ## Simplicity first
 
-This rule is strict. The library is small: a Triton kernel, a SciPy fallback and three public functions. Keep code, tests and tooling easy to read in one sitting.
+This rule is strict. The library is small: a Triton kernel, a SciPy fallback and four public functions. Keep code, tests and tooling easy to read in one sitting.
 
 - Write the simplest code that does the job. Give up about 1% of performance rather than accept an over-engineered or over-complex implementation.
 - Build only what a current user or release decision needs. No options, modes, hooks or abstractions for later.
