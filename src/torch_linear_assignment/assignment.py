@@ -145,6 +145,27 @@ def _uses_triton(cost: torch.Tensor) -> bool:
     return not _prefers_host(*cost.shape)
 
 
+def uses_triton(shape: tuple[int, int, int], device: torch.device) -> bool:
+    """Return whether a cost of this shape on this device is routed to the Triton solve.
+
+    Ask before building a cost, for example to decide whether a new shape can cost a kernel compile.
+    It solves nothing and never warns about the SciPy fallback.
+
+    Args:
+      shape: Cost shape ``(B, W, T)``.
+      device: Device the cost will live on; pass a tensor's ``device``, which carries the GPU index.
+
+    Returns:
+      ``True`` for a CUDA device that supports the Triton path and a batch too large for the
+      SciPy shortcut, otherwise ``False``.
+
+    Examples:
+      >>> uses_triton((8, 300, 30), torch.device("cpu"))
+      False
+    """
+    return device.type == "cuda" and _device_uses_triton(device) and not _prefers_host(*shape)
+
+
 def _solve_on_host(cost: torch.Tensor) -> torch.Tensor:
     """Solve with SciPy on host memory, so any non-CPU device, such as CUDA, MPS or XPU, is copied first."""
     if cost.device.type != "cpu":

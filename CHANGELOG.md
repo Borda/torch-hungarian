@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Add `uses_triton(shape, device)`, which tells a caller whether a cost of that shape would be solved by the Triton kernel, without solving it or warning about the fallback.
+
 ## v0.4.0 - 2026-12-10
 
 ### Changed
